@@ -1774,11 +1774,11 @@ def effective_region_label(region, lat, lng, location_fallback=False):
 
 
 def not_in_region_text(region_name):
-    return f"not found in {region_name}"
+    return f"no recorded sightings in {region_name}"
 
 
 def not_in_region_display(common, scientific, region_name):
-    """Exact wording shown on the card, e.g. 'Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.'"""
+    """Exact wording shown on the card, e.g. 'Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.'"""
     name = (common or "").strip()
     sci = (scientific or "").strip()
     if name and sci:
@@ -4239,7 +4239,7 @@ def not_in_region_enabled(debug=False, raw=None):
     """FINFINDR_NOT_IN_REGION=1 turns the out-of-region flag on. Default OFF.
 
     This is a design change: freshwater and other inland taxa that pass the
-    marine gate are named, then flagged as not found in the effective region.
+    marine gate are named, then flagged as having no recorded sightings in the effective region.
     A debug not_in_region=0/1 form field overrides the environment for one request.
     """
     forced = _eval_forced("FINFINDR_NOT_IN_REGION")

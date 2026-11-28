@@ -2941,11 +2941,11 @@ class IdentifyTests(unittest.TestCase):
                 self.assertEqual(body["region_label"], "Sea of Cortez / La Paz")
                 flag = body["not_in_region"]
                 self.assertEqual(flag["region"], "Sea of Cortez / La Paz")
-                self.assertEqual(flag["text"], "not found in Sea of Cortez / La Paz")
-                self.assertIn("not found in Sea of Cortez", flag["text"])
+                self.assertEqual(flag["text"], "no recorded sightings in Sea of Cortez / La Paz")
+                self.assertIn("no recorded sightings in Sea of Cortez", flag["text"])
                 self.assertEqual(
                     flag["display"],
-                    f"{common} ({scientific}) — not found in Sea of Cortez / La Paz.",
+                    f"{common} ({scientific}) — no recorded sightings in Sea of Cortez / La Paz.",
                 )
                 self.assertIsNone(body["discovery"])
                 self.assertIn("not_in_region", body["meta"]["evidence"])
@@ -3046,10 +3046,10 @@ class IdentifyTests(unittest.TestCase):
                 region="caribbean",
             )
             self.assertEqual(caribbean["not_in_region"]["region"], "Caribbean")
-            self.assertEqual(caribbean["not_in_region"]["text"], "not found in Caribbean")
+            self.assertEqual(caribbean["not_in_region"]["text"], "no recorded sightings in Caribbean")
             self.assertEqual(
                 caribbean["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Caribbean.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Caribbean.",
             )
             inland = self._post_named(
                 "Carassius auratus", "Goldfish", "orange body and no dorsal spines",
@@ -3077,10 +3077,10 @@ class IdentifyTests(unittest.TestCase):
             )
             self.assertEqual(body["region_label"], "Sea of Cortez / La Paz")
             self.assertEqual(body["not_in_region"]["region"], "Sea of Cortez / La Paz")
-            self.assertEqual(body["not_in_region"]["text"], "not found in Sea of Cortez / La Paz")
+            self.assertEqual(body["not_in_region"]["text"], "no recorded sightings in Sea of Cortez / La Paz")
             self.assertEqual(
                 body["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
             )
             self.assertEqual(body["not_in_region"]["region"], body["region_label"])
         finally:
@@ -3099,10 +3099,10 @@ class IdentifyTests(unittest.TestCase):
                 region="other", lat="24.2", lng="-110.3",
             )
             self.assertEqual(body["not_in_region"]["region"], "Sea of Cortez / La Paz")
-            self.assertEqual(body["not_in_region"]["text"], "not found in Sea of Cortez / La Paz")
+            self.assertEqual(body["not_in_region"]["text"], "no recorded sightings in Sea of Cortez / La Paz")
             self.assertEqual(
                 body["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
             )
         finally:
             os.environ.pop("FINFINDR_NOT_IN_REGION", None)
@@ -3155,10 +3155,10 @@ class IdentifyTests(unittest.TestCase):
             self.assertEqual(body["region_label"], "Sea of Cortez / La Paz")
             self.assertEqual(
                 body["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
             )
             self.assertEqual(body["not_in_region"]["region"], body["region_label"])
-            self.assertEqual(body["not_in_region"]["text"], "not found in Sea of Cortez / La Paz")
+            self.assertEqual(body["not_in_region"]["text"], "no recorded sightings in Sea of Cortez / La Paz")
             decision = body["meta"]["not_in_region_decision"]
             self.assertTrue(decision["fired"])
             self.assertEqual(decision["reason"], "attached")
@@ -3258,7 +3258,7 @@ class IdentifyTests(unittest.TestCase):
                 body = self._post_named(scientific, common, trait, region="sea-of-cortez")
                 self.assertEqual(
                     body["not_in_region"]["display"],
-                    f"{common} ({scientific}) — not found in Sea of Cortez / La Paz.",
+                    f"{common} ({scientific}) — no recorded sightings in Sea of Cortez / La Paz.",
                     scientific,
                 )
                 decision = body["meta"]["not_in_region_decision"]
@@ -3284,7 +3284,7 @@ class IdentifyTests(unittest.TestCase):
             )
             self.assertEqual(
                 body["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
             )
             decision = body["meta"]["not_in_region_decision"]
             self.assertTrue(decision["fired"])
@@ -3343,7 +3343,7 @@ class IdentifyTests(unittest.TestCase):
             self.assertEqual(body["candidates"][0]["confidence"], "high")
             self.assertEqual(
                 body["not_in_region"]["display"],
-                "Goldfish (Carassius auratus) — not found in Sea of Cortez / La Paz.",
+                "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
             )
             self.assertTrue(body["meta"]["verify_succeeded"])
             decision = body["meta"]["not_in_region_decision"]
@@ -3770,11 +3770,23 @@ class NotInRegionRuleTests(unittest.TestCase):
             finfindr_server.not_in_region_display(
                 "Pumpkinseed", "Lepomis gibbosus", "Sea of Cortez / La Paz"
             ),
-            "Pumpkinseed (Lepomis gibbosus) — not found in Sea of Cortez / La Paz.",
+            "Pumpkinseed (Lepomis gibbosus) — no recorded sightings in Sea of Cortez / La Paz.",
         )
         self.assertIn(
-            "not found in Sea of Cortez",
+            "no recorded sightings in Sea of Cortez",
             finfindr_server.not_in_region_text("Sea of Cortez / La Paz"),
+        )
+
+    def test_not_in_region_text_says_no_recorded_sightings(self):
+        self.assertEqual(
+            finfindr_server.not_in_region_text("Sea of Cortez / La Paz"),
+            "no recorded sightings in Sea of Cortez / La Paz",
+        )
+        self.assertEqual(
+            finfindr_server.not_in_region_display(
+                "Goldfish", "Carassius auratus", "Sea of Cortez / La Paz"
+            ),
+            "Goldfish (Carassius auratus) — no recorded sightings in Sea of Cortez / La Paz.",
         )
 
     def test_effective_region_follows_the_picked_region(self):
