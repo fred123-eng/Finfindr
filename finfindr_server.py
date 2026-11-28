@@ -6210,7 +6210,7 @@ def read_identify_request():
             except Exception:
                 app.logger.warning("Could not decode JSON image")
                 image_bytes = b""
-    return saw_image, image_bytes, fields
+    return saw_image, image_bytes, ff35_guard_fields(fields)
 
 
 def stamp_meta(meta, request_started):
@@ -6420,6 +6420,67 @@ def health():
         "models": models,
         "fallback_model": "",
     })
+
+
+# --- FF-35: per-request debug and eval fields need the eval guard ------------------
+# Before FF-35, debug=1 plus a form field changed behavior for one request with no
+# credential, on every build: model, models, verify, discovery, species_list, nocache,
+# exclude_observation_id and the feature flags (unsure_promote, not_in_region, lookalike,
+# first_guess). lookalike and first_guess add paid model calls. Now those fields are read
+# only when the same eval guard passes: FINFINDR_EVAL_OVERRIDE is exactly "1", a non-empty
+# FINFINDR_EVAL_TOKEN is set, and the X-FinFindr-Eval-Token header matches it under
+# hmac.compare_digest. Otherwise they are dropped before the pipeline sees them, so the
+# request runs as if debug were absent. Only the fields in the two allowlists survive.
+# debug=1 alone has no server-side effect and returns nothing extra.
+import hmac as _hmac_compare
+
+FF35_PUBLIC_FIELDS = ("region", "lat", "lng", "sync")
+FF35_EVAL_FIELDS = (
+    "debug", "model", "models", "verify", "discovery", "unsure_promote", "not_in_region",
+    "lookalike", "first_guess", "species_list", "nocache", "exclude_observation_id",
+)
+FF35_TOKEN_HEADER = "X-FinFindr-Eval-Token"
+
+
+def ff35_guard(headers):
+    """(passes, reason). reason is a code, never a token value."""
+    if os.environ.get("FINFINDR_EVAL_OVERRIDE") != "1":
+        return False, "override_disabled"
+    expected = os.environ.get("FINFINDR_EVAL_TOKEN") or ""
+    if not expected.strip():
+        return False, "no_server_token"
+    sent = headers.get(FF35_TOKEN_HEADER) or ""
+    if not sent:
+        return False, "no_token"
+    if not _hmac_compare.compare_digest(sent.encode("utf-8"), expected.encode("utf-8")):
+        return False, "bad_token"
+    return True, ""
+
+
+def ff35_fields_allowed(headers):
+    """True when this request may use the debug and eval fields. Tests patch this name."""
+    return ff35_guard(headers)[0]
+
+
+def ff35_guard_fields(fields):
+    """Drop every field the request is not allowed to use. Logs names only, never values or a token."""
+    fields = fields if isinstance(fields, dict) else {}
+    headers = request.headers
+    if ff35_fields_allowed(headers):
+        allowed = set(FF35_PUBLIC_FIELDS) | set(FF35_EVAL_FIELDS)
+        return {key: value for key, value in fields.items() if key in allowed}
+    kept = {key: value for key, value in fields.items() if key in FF35_PUBLIC_FIELDS}
+    # species_list=short is what the public page sends and is never more expensive than the default.
+    if (fields.get("species_list") or "").strip().lower() == "short":
+        kept["species_list"] = "short"
+    ignored = sorted(key for key in fields if key in FF35_EVAL_FIELDS and key not in kept)
+    sent_token = headers.get(FF35_TOKEN_HEADER) is not None
+    if ignored or sent_token:
+        app.logger.warning(
+            "field_guard ignored fields=%s reason=%s token_header=%s",
+            ",".join(ignored)[:200] or "none", ff35_guard(headers)[1], "yes" if sent_token else "no",
+        )
+    return kept
 
 
 def _request_wants_sync():

@@ -13,6 +13,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import offline_guard  # noqa: E402  (blocks the network and turns prefetch off before the app imports)
+
+offline_guard.install()
 os.environ["FINFINDR_PREFETCH"] = "0"
 os.environ.pop("SPECIES_LIST_MODE", None)
 
@@ -177,10 +180,30 @@ class IdentifyTests(unittest.TestCase):
         self.post_patch = patch("finfindr_server.http.post", side_effect=self.fake_post)
         self.get_patch.start()
         self.post_patch.start()
+        # FF-35: debug form fields are honored only with the eval guard. These legacy tests drive
+        # the debug fields directly, so they run with the field guard open. test_lockdown.py runs
+        # the same routes with FF35_GUARD_OPEN = False and the real guard.
+        self.ff35_patch = None
+        if getattr(self, "FF35_GUARD_OPEN", True):
+            self.ff35_patch = patch("finfindr_server.ff35_fields_allowed", return_value=True)
+            self.ff35_patch.start()
 
     def tearDown(self):
+        # Let the app's own worker threads finish while the fakes are still in place. A thread that
+        # outlives its test would otherwise call the real http.get (the offline guard caught this).
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            live = [
+                t for t in threading.enumerate()
+                if t.name.startswith("finfindr-") and t is not threading.current_thread()
+            ]
+            if not live:
+                break
+            time.sleep(0.02)
         self.get_patch.stop()
         self.post_patch.stop()
+        if getattr(self, "ff35_patch", None):
+            self.ff35_patch.stop()
         shutil.rmtree(getattr(self, "cache_dir", ""), ignore_errors=True)
 
     def fake_get(self, url, params=None, **kwargs):
