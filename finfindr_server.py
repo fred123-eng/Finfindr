@@ -7,6 +7,7 @@ import base64
 import contextvars
 import fcntl
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -3674,6 +3675,7 @@ def _bundle_model_reports(models, reports, attempts):
             "top": listed[0]["scientific_name"] if listed else "",
             "candidates": listed,
             "reply": report.get("text") or "",
+            "system_fingerprint": _fingerprint_of(report.get("data")),
         }
         app.logger.info(
             "model reply model=%s ok=%s ms=%s reply=%s",
@@ -3753,6 +3755,7 @@ def _apply_model_bundle(meta, bundle, final_source=""):
     meta["agreement"] = bool(bundle.get("agreement"))
     meta["final_source"] = final_source or ""
     meta["fallback_used"] = False
+    apply_instrumentation_basics(meta, bundle)
     return meta
 
 
@@ -4223,6 +4226,9 @@ def lookalike_enabled(debug=False, raw=None):
 
     A debug lookalike=0/1 form field overrides the environment for one request.
     """
+    forced = _eval_forced("FINFINDR_LOOKALIKE_PASS")
+    if forced is not None:
+        return forced
     if debug and (raw or "").strip() in ("0", "1"):
         return raw.strip() == "1"
     flag = (os.environ.get("FINFINDR_LOOKALIKE_PASS", "0") or "0").strip().lower()
@@ -4236,6 +4242,9 @@ def not_in_region_enabled(debug=False, raw=None):
     marine gate are named, then flagged as not found in the effective region.
     A debug not_in_region=0/1 form field overrides the environment for one request.
     """
+    forced = _eval_forced("FINFINDR_NOT_IN_REGION")
+    if forced is not None:
+        return forced
     if debug and (raw or "").strip() in ("0", "1"):
         return raw.strip() == "1"
     flag = (os.environ.get("FINFINDR_NOT_IN_REGION", "0") or "0").strip().lower()
@@ -4469,6 +4478,9 @@ def first_guess_enabled(debug=False, raw=None):
 
     A debug first_guess=0/1 form field overrides the environment for one request.
     """
+    forced = _eval_forced("FINFINDR_FIRST_GUESS")
+    if forced is not None:
+        return forced
     if debug and (raw or "").strip() in ("0", "1"):
         return raw.strip() == "1"
     flag = (os.environ.get("FINFINDR_FIRST_GUESS", "0") or "0").strip().lower()
@@ -4889,6 +4901,9 @@ def unsure_promote_enabled(debug=False, raw=None):
 
     A debug unsure_promote=0/1 form field overrides the environment for one request.
     """
+    forced = _eval_forced("FINFINDR_UNSURE_PROMOTE")
+    if forced is not None:
+        return forced
     if debug and (raw or "").strip() in ("0", "1"):
         return raw.strip() == "1"
     flag = (os.environ.get("FINFINDR_UNSURE_PROMOTE", "0") or "0").strip().lower()
@@ -5896,6 +5911,274 @@ def _coerce_field(value):
     return str(value)
 
 
+# --- FF-34: eval instrumentation (logging only) and the eval-only flag override ----
+# Part A adds meta.features.*, meta.flags, meta.inland_off_list, meta.answer_final and
+# meta.system_fingerprint. It reads values the pipeline already computed. It makes no
+# model call and no network call, and it never changes an answer: every builder below
+# is wrapped so an error is logged and dropped. FINFINDR_INSTRUMENT=0 turns it off.
+# Part B lets a staging eval run flip the four new-feature flags for one request. It is
+# refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
+# matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
+
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS")
+EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
+EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
+_EVAL_FLAGS_HEADER_MAX = 200
+_EVAL_OVERRIDES = contextvars.ContextVar("finfindr_eval_overrides", default=None)
+_SAFE_VALUE = re.compile(r"^[A-Za-z0-9._:,/+=-]{0,80}$")
+
+
+def instrumentation_enabled():
+    """FINFINDR_INSTRUMENT=0 turns the FF-34 meta off. Default on."""
+    return (os.environ.get("FINFINDR_INSTRUMENT", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _eval_forced(env_name):
+    """True or False when an authorised eval request set this flag; None otherwise."""
+    state = _EVAL_OVERRIDES.get()
+    if not state:
+        return None
+    return (state.get("flags") or {}).get(env_name)
+
+
+def eval_override_enabled():
+    return os.environ.get("FINFINDR_EVAL_OVERRIDE") == "1"
+
+
+def _eval_refusal(token_in):
+    """Reason code when the request must be refused, else ''. Never touches the token value in a log."""
+    if not eval_override_enabled():
+        return "override_disabled"
+    expected = os.environ.get("FINFINDR_EVAL_TOKEN") or ""
+    if not expected.strip():
+        return "no_server_token"
+    if not token_in:
+        return "no_token"
+    if not hmac.compare_digest(token_in.encode("utf-8"), expected.encode("utf-8")):
+        return "bad_token"
+    return ""
+
+
+def parse_eval_flags(raw):
+    """'UNSURE_PROMOTE=1,NOT_IN_REGION=0' -> ({'FINFINDR_UNSURE_PROMOTE': True, ...}, error)."""
+    flags = {}
+    raw = (raw or "").strip()
+    if len(raw) > _EVAL_FLAGS_HEADER_MAX:
+        return None, "flags header too long"
+    for part in [p.strip() for p in raw.split(",") if p.strip()]:
+        name, sep, value = part.partition("=")
+        name = name.strip().upper()
+        if name.startswith("FINFINDR_"):
+            name = name[len("FINFINDR_"):]
+        value = value.strip()
+        if not sep or name not in EVAL_OVERRIDE_FLAGS:
+            return None, "flag not allowed: " + re.sub(r"[^A-Za-z0-9_]", "", name)[:40]
+        if value not in ("0", "1"):
+            return None, "flag value must be 0 or 1: " + name
+        key = "FINFINDR_" + name
+        if key in flags:
+            return None, "duplicate flag: " + name
+        flags[key] = value == "1"
+    return flags, ""
+
+
+def eval_override_from_headers(headers, job_id=""):
+    """Returns (override, refusal_response). (None, None) when the request carries no eval headers.
+
+    Any eval header on a request that is not authorised is refused with a 403 and one log line
+    (reason code only). A non-allowlisted or malformed flag from an authorised caller is a 400.
+    """
+    token_in = headers.get(EVAL_TOKEN_HEADER)
+    flags_in = headers.get(EVAL_FLAGS_HEADER)
+    if token_in is None and flags_in is None:
+        return None, None
+    reason = _eval_refusal(token_in)
+    if reason:
+        app.logger.warning("eval_override refused reason=%s", reason)
+        return None, (jsonify(_error_body("Eval override refused")), 403)
+    flags, error = parse_eval_flags(flags_in)
+    if flags is None:
+        app.logger.warning("eval_override rejected reason=%s", error)
+        return None, (jsonify(_error_body("Eval override rejected: " + error)), 400)
+    shown = ",".join(f"{key[len('FINFINDR_'):]}={'1' if value else '0'}" for key, value in sorted(flags.items()))
+    app.logger.info("eval_override used job_id=%s flags=%s", job_id or "sync", shown or "none")
+    return {"flags": flags, "job_id": job_id or ""}, None
+
+
+def _eval_override_meta():
+    state = _EVAL_OVERRIDES.get()
+    if not state:
+        return None
+    return {
+        "used": True,
+        "flags": {key[len("FINFINDR_"):]: bool(value) for key, value in sorted((state.get("flags") or {}).items())},
+        "job_id": state.get("job_id") or "",
+    }
+
+
+def _safe_value(value):
+    text = str(value) if value is not None else ""
+    return text if _SAFE_VALUE.match(text) else "<redacted>"
+
+
+def flags_snapshot():
+    """The effective environment value of each feature flag. Fixed list: booleans and plain values only."""
+    token = _EVAL_OVERRIDES.set(None)  # the snapshot is the environment, not a per-request override
+    try:
+        snapshot = {
+            "UNSURE_PROMOTE": unsure_promote_enabled(),
+            "NOT_IN_REGION": not_in_region_enabled(),
+            "LOOKALIKE_PASS": lookalike_enabled(),
+            "FIRST_GUESS": first_guess_enabled(),
+            "VERIFY": verification_enabled(False, None),
+            "DISCOVERY": discovery_enabled(False, None),
+            "VERIFY_ACCEPT_LIKELY": verify_accepts_likely(),
+            "MODEL_CACHE": model_cache_enabled(),
+            "EVAL_OVERRIDE": eval_override_enabled(),
+            "INSTRUMENT": instrumentation_enabled(),
+            "SCOPE": _safe_value(scope_setting()),
+            "RANGE_KM": range_km(),
+            "RANGE_MAX": range_record_limit(),
+            "LOOKALIKE_MODEL": _safe_value(lookalike_model()),
+            "FIRST_GUESS_MODEL": _safe_value(first_guess_model()),
+            "XAI_SEED": resolve_seed(),
+            "XAI_TEMPERATURE": XAI_TEMPERATURE,
+            "XAI_MODELS": _safe_value(",".join(configured_models())),
+        }
+    finally:
+        _EVAL_OVERRIDES.reset(token)
+    return snapshot
+
+
+def _fingerprint_of(data):
+    if not isinstance(data, dict):
+        return ""
+    value = data.get("system_fingerprint")
+    if not isinstance(value, str):
+        return ""
+    return value if _SAFE_VALUE.match(value) else ""
+
+
+def _answer_snapshot(shown, certainty):
+    """Name and certainty only. Copies two strings; never keeps a reference to a candidate."""
+    try:
+        top = (shown[0].get("scientific_name") or "") if shown else ""
+    except Exception:
+        top = ""
+    return {"name": str(top), "certainty": str(certainty or "")}
+
+
+def _feature(enabled, fired, changed, before, after, reason, **extra):
+    record = {
+        "enabled": bool(enabled),
+        "fired": bool(fired),
+        "changed": bool(changed),
+        "before": before,
+        "after": after,
+        "reason": reason or "",
+    }
+    record.update(extra)
+    return record
+
+
+def build_feature_meta(c):
+    """meta.features from values the pipeline already computed. Pure: no model call, no network."""
+    features = {}
+    final = c["final"]
+
+    nir = c.get("nir_decision")
+    nir_note = bool(c.get("nir_note"))
+    features["not_in_region"] = _feature(
+        c["nir_on"], bool(nir and nir.get("fired")), nir_note,
+        dict(c["nir_answer"], note=False), dict(c["nir_answer"], note=nir_note),
+        (nir or {}).get("reason") or ("disabled" if not c["nir_on"] else "not_evaluated"),
+        worms_marine=(nir or {}).get("worms_marine"), worms_freshwater=(nir or {}).get("worms_freshwater"),
+        worms_brackish=(nir or {}).get("worms_brackish"), worms_terrestrial=(nir or {}).get("worms_terrestrial"),
+        records_in_radius=(nir or {}).get("records_in_radius"), gps_in_region=(nir or {}).get("gps_in_region"),
+    )
+
+    inland = bool(c.get("inland_off_list"))
+    site = c.get("inland_site") or {}
+    would_force = bool(site.get("focus_off_list") and not site.get("range_extension"))
+    skipped = bool(inland and would_force)
+    features["inland_off_list"] = _feature(
+        c["nir_on"], inland, bool(skipped and site.get("certainty") != "unsure"),
+        {"name": site.get("name", ""), "certainty": "unsure" if would_force else site.get("certainty", "")},
+        {"name": site.get("name", ""), "certainty": site.get("certainty_after", "")},
+        ("inland_skips_forced_unsure" if skipped else ("inland_no_effect" if inland else
+         ("not_inland_or_not_evaluated" if c["nir_on"] else "disabled"))),
+        eligible=bool(site.get("eligible")), focus_off_list=bool(site.get("focus_off_list")),
+        range_extension=bool(site.get("range_extension")),
+    )
+
+    ff28 = c.get("ff28_decision")
+    ff28_changed = c.get("ff28_cap") is not None
+    p2 = bool(c.get("ff28_p2_fired"))
+    ff28_before = {"name": "", "certainty": "unsure"} if p2 else c["ff28_before"]
+    stage_after = c["ff28_p2_after"] if p2 else c["ff28_p1_after"]
+    ff28_after = dict(stage_after, certainty=cap_certainty(stage_after["certainty"], "likely")) if ff28_changed else c["ff28_before"]
+    features["unsure_promote"] = _feature(
+        c["ff28_on"], ff28_changed, ff28_changed, ff28_before, ff28_after,
+        (ff28 or {}).get("reason") or ("disabled" if not c["ff28_on"] else "not_evaluated"),
+        path=(ff28 or {}).get("path") or "", decision_ref="meta.ff28_decision",
+    )
+
+    common_only = bool(c.get("clash_common") and not c.get("clash_card"))
+    features["ff28a_color_check"] = _feature(
+        c["ff28_on"], common_only, p2,
+        {"name": "", "certainty": "unsure"} if common_only else c["ff28_before"],
+        ff28_after if p2 else ({"name": "", "certainty": "unsure"} if common_only else c["ff28_before"]),
+        ("common_name_clash_cleared" if p2 else ("common_name_only_clash" if common_only else
+         ("card_or_photo_clash" if c.get("clash_common") else "no_clash"))),
+        clash_with_common_name=bool(c.get("clash_common")), clash_card_only=bool(c.get("clash_card")),
+    )
+
+    la = c.get("la_meta")
+    la_changed = bool(la) and (c["la_before"] != c["la_after"])
+    features["lookalike"] = _feature(
+        c["la_on"], bool(la) and la.get("outcome") in ("switch", "uncertain"), la_changed,
+        c["la_before"], c["la_after"],
+        (la or {}).get("reason") or (la or {}).get("outcome") or ("disabled" if not c["la_on"] else "not_evaluated"),
+        outcome=(la or {}).get("outcome") or "", chosen=(la or {}).get("chosen") or "",
+    )
+
+    fg = c.get("fg_decision")
+    fg_changed = bool(fg) and (c["fg_before"] != c["fg_after"])
+    features["first_guess"] = _feature(
+        c["fg_on"], bool(fg) and fg.get("outcome") in ("hold", "lookalike", "unsure"), fg_changed,
+        c["fg_before"], c["fg_after"],
+        (fg or {}).get("reason") or (fg or {}).get("outcome") or ("disabled" if not c["fg_on"] else "not_evaluated"),
+        outcome=(fg or {}).get("outcome") or "",
+    )
+
+    likely_pass = bool(c.get("likely_pass"))
+    accept_changed = bool(likely_pass and not c.get("strict_pass") and c["accept_before"]["certainty"] != "confident")
+    features["verify_accept_likely"] = _feature(
+        c["accept_on"], likely_pass, accept_changed, c["accept_before"],
+        dict(c["accept_before"], certainty="confident") if (accept_changed or c.get("verified_id")) else c["accept_before"],
+        "likely_reply_names_leader" if likely_pass else ("strict_pass" if c.get("strict_pass") else "not_verified"),
+    )
+    return features
+
+
+def apply_instrumentation_basics(meta, bundle):
+    """meta.flags, meta.system_fingerprint, meta.eval_override. Called wherever the model bundle is applied."""
+    if not instrumentation_enabled():
+        return meta
+    try:
+        meta["flags"] = flags_snapshot()
+        mc = (bundle or {}).get("model_candidates") or {}
+        narrative = (bundle or {}).get("model") or ""
+        prints = {name: (entry or {}).get("system_fingerprint") or "" for name, entry in mc.items()}
+        meta["system_fingerprint"] = prints.get(narrative) or next((v for v in prints.values() if v), "")
+        override = _eval_override_meta()
+        if override:
+            meta["eval_override"] = override
+    except Exception:
+        app.logger.warning("ff34 instrumentation basics failed", exc_info=True)
+    return meta
+
+
 def read_identify_request():
     """Form uploads and JSON uploads share one field map and one image path."""
     fields = {}
@@ -6192,8 +6475,10 @@ def _force_unsure(data):
     return data
 
 
-def _execute_job(job_id, image_bytes, fields):
+def _execute_job(job_id, image_bytes, fields, eval_override=None):
     _JOB_ID.set(job_id)
+    if eval_override:
+        _EVAL_OVERRIDES.set(eval_override)
     started = time.monotonic()
     job_update(job_id, status="running", progress="Identifying")
     with app.app_context():
@@ -6217,7 +6502,12 @@ def identify():
     The browser polls GET /identify/status/<job_id>. The work runs on a thread,
     and the job file is on disk so any gunicorn worker can read it.
     """
-    if not _request_wants_sync():
+    sync = _request_wants_sync()
+    job_id = uuid.uuid4().hex
+    eval_override, refusal = eval_override_from_headers(request.headers, "" if sync else job_id)
+    if refusal is not None:
+        return refusal
+    if not sync:
         saw_image, image_bytes, fields = read_identify_request()
         if not saw_image:
             return jsonify({
@@ -6229,7 +6519,6 @@ def identify():
                 "error": "Please upload a valid photo",
                 "meta": stamp_meta({}, time.monotonic()),
             }), 400
-        job_id = uuid.uuid4().hex
         job_write(job_id, {
             "id": job_id,
             "status": "pending",
@@ -6238,7 +6527,7 @@ def identify():
             "result": None,
         })
         worker = threading.Thread(
-            target=_execute_job, args=(job_id, image_bytes, fields), name="finfindr-job", daemon=True,
+            target=_execute_job, args=(job_id, image_bytes, fields, eval_override), name="finfindr-job", daemon=True,
         )
         worker.start()
         return jsonify({
@@ -6253,6 +6542,8 @@ def identify():
 
     @copy_current_request_context
     def run():
+        if eval_override:
+            _EVAL_OVERRIDES.set(eval_override)
         try:
             holder["out"] = _identify_http()
         except Exception as exc:
@@ -6684,6 +6975,8 @@ def _identify_with_nature(
         verification and verification.get("decision") not in ("", "UNSURE", "NO_MATCH")
     )
     shown = public_candidates(candidates, species, preserve_order=verifier_ordered)
+    # FF-34: read-only snapshots for meta.features. They copy name and certainty strings only.
+    instr = {"ff28_before": _answer_snapshot(shown, certainty)}
     ff28_on = unsure_promote_enabled(debug, fields.get("unsure_promote")) and not nature_off
     ff28_decision = None
     ff28_cap = None
@@ -6692,10 +6985,13 @@ def _identify_with_nature(
         if promoted != certainty:
             certainty = promoted
             ff28_cap = "likely"
+    instr["ff28_p1_after"] = _answer_snapshot(shown, certainty)
     la_meta = None
     la_cap = None
+    instr["la_before"] = instr["la_after"] = _answer_snapshot(shown, certainty)
     if lookalike_enabled(debug, fields.get("lookalike")) and not nature_off:
         job_progress("Comparing look-alikes")
+        instr["la_before"] = _answer_snapshot(shown, certainty)
         la_meta, _, la_certainty = run_lookalike_pass(
             jpeg_bytes, shown, certainty, locality, xai_key, request_started, use_cache=use_cache,
         )
@@ -6711,6 +7007,7 @@ def _identify_with_nature(
             candidates = _order_candidates(sort_candidates(candidates), chosen)
             shown = _order_candidates(shown, chosen)
             verifier_ordered = True
+        instr["la_after"] = _answer_snapshot(shown, certainty)
     notes_text = _field_value(text, "Notes")
     known_traits = SPECIES_TRAITS.get((shown[0].get("scientific_name") if shown else "").lower(), "") if shown else ""
     trait_conflict = bool(shown) and traits_contradict(
@@ -6718,6 +7015,11 @@ def _identify_with_nature(
         f"{shown[0].get('common_name') or ''} {known_traits}",
     )
     ff28_p2_fired = False
+    instr["clash_common"] = bool(trait_conflict)
+    try:
+        instr["clash_card"] = bool(shown) and traits_contradict(f"{shown[0].get('trait') or ''} {notes_text}", known_traits)
+    except Exception:
+        instr["clash_card"] = False
     if ff28_on and trait_conflict:
         cleared, p2_decision = ff28_p2_clears_clash(
             shown, candidates, species, photo_quality, f"{shown[0].get('trait') or ''} {notes_text}",
@@ -6728,6 +7030,7 @@ def _identify_with_nature(
             ff28_p2_fired = True
             ff28_cap = "likely"
         ff28_decision = p2_decision
+    instr["ff28_p2_after"] = _answer_snapshot(shown, certainty)
     discovery = None
     notable_note = ""
     evidence = [f"photo_{photo_quality}"]
@@ -6777,6 +7080,7 @@ def _identify_with_nature(
         and verification["scientific_name"].lower() == focus.lower()
     )
     fg_cap = None
+    instr["fg_before"] = instr["fg_after"] = _answer_snapshot(shown, certainty)
     if fg_decision is not None:
         guess, fg_decision = collect_first_guess(fg_handle, fg_decision)
         shown, candidates, certainty, fg_cap = apply_first_guess_to_result(
@@ -6792,6 +7096,7 @@ def _identify_with_nature(
             request_started=request_started,
             use_cache=use_cache,
         )
+        instr["fg_after"] = _answer_snapshot(shown, cap_certainty(certainty, fg_cap))
         if shown:
             focus = shown[0]["scientific_name"]
         if fg_decision.get("guess_ms"):
@@ -6939,9 +7244,16 @@ def _identify_with_nature(
         and taxon_is_freshwater_or_inland(focus)
     )
     focus_off_list = bool(shown and shown[0].get("off_list"))
+    instr["inland_site"] = {
+        "name": _answer_snapshot(shown, certainty)["name"], "certainty": certainty,
+        "focus_off_list": focus_off_list,
+        "range_extension": bool(discovery and discovery.get("type") == "possible_range_extension"),
+        "eligible": bool(not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off and not no_match and focus),
+    }
     if focus_off_list and not (discovery and discovery.get("type") == "possible_range_extension"):
         if not inland_off_list:
             certainty = "unsure"
+    instr["inland_site"]["certainty_after"] = certainty
     total_ms = int(round((time.monotonic() - request_started) * 1000))
     meta = _identification_meta(
         mode, sent, available, truncated, source, list_fetch_ms, model_ms,
@@ -6974,6 +7286,7 @@ def _identify_with_nature(
     passed = 1 if strict_pass or likely_pass else 0
     verified_id = bool((strict_pass or likely_pass) and not no_match)
     meta_pass_via = "confident" if strict_pass else ("likely" if likely_pass else "")
+    instr["accept_before"] = _answer_snapshot(shown, certainty)
     if verified_id and not no_match:
         certainty = "confident"
         for item in shown[:1]:
@@ -7045,6 +7358,7 @@ def _identify_with_nature(
         meta["ff28_decision"] = ff28_decision
         log_ff28_decision(ff28_decision)
     not_in_region = None
+    instr["nir_answer"] = _answer_snapshot(shown, certainty)
     if not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off:
         # Never raise certainty. Never cap it because the note attaches.
         # Never attach a discovery / KNOWN_OUT_OF_RANGE badge.
@@ -7067,6 +7381,26 @@ def _identify_with_nature(
                 discovery = None
             evidence.append("not_in_region")
             meta["evidence"] = evidence
+    if instrumentation_enabled():
+        try:
+            final_answer = _answer_snapshot(shown, certainty)
+            if no_match:
+                final_answer["name"] = ""
+            meta["inland_off_list"] = bool(inland_off_list)
+            meta["answer_final"] = final_answer
+            meta["features"] = build_feature_meta(dict(
+                instr,
+                final=final_answer,
+                nir_on=bool(not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off),
+                nir_decision=meta.get("not_in_region_decision"), nir_note=bool(not_in_region),
+                ff28_on=ff28_on, ff28_decision=ff28_decision, ff28_cap=ff28_cap, ff28_p2_fired=ff28_p2_fired,
+                la_on=bool(lookalike_enabled(debug, fields.get("lookalike")) and not nature_off), la_meta=la_meta,
+                fg_on=bool(first_guess_enabled(debug, fields.get("first_guess")) and not nature_off), fg_decision=fg_decision,
+                accept_on=verify_accepts_likely(), likely_pass=likely_pass, strict_pass=strict_pass, verified_id=verified_id,
+                inland_off_list=inland_off_list,
+            ))
+        except Exception:
+            app.logger.warning("ff34 feature meta failed", exc_info=True)
     source_candidate = (shown[0] if shown else None) or (candidates[0] if candidates else None)
     _apply_model_bundle(meta, result, final_source_for(source_candidate))
     meta = stamp_meta(meta, request_started)

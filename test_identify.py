@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -4791,3 +4792,582 @@ class UnsurePromoteTests(unittest.TestCase):
                 [c["scientific_name"] for c in on["candidates"]],
                 [c["scientific_name"] for c in off["candidates"]],
             )
+
+
+FF34_ENV = (
+    "FINFINDR_UNSURE_PROMOTE", "FINFINDR_NOT_IN_REGION", "FINFINDR_LOOKALIKE_PASS", "FINFINDR_FIRST_GUESS",
+    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT",
+)
+FF34_TOKEN = "ff34-test-token-8c1f6a0d"
+FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
+
+
+def ff34_strip_meta(value):
+    """Meta without timing fields and without the FF-34 additions, for answers-unchanged comparisons."""
+    drop = {"features", "flags", "inland_off_list", "answer_final", "system_fingerprint", "eval_override"}
+    if isinstance(value, dict):
+        return {
+            k: ff34_strip_meta(v) for k, v in value.items()
+            if k not in drop and not FF34_VOLATILE.search(k)
+        }
+    if isinstance(value, list):
+        return [ff34_strip_meta(v) for v in value]
+    return value
+
+
+class Ff34Tests(unittest.TestCase):
+    """FF-34 Part A (instrumentation, logging only) and Part B (eval-only flag override). No live calls."""
+
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+    _species = UnsurePromoteTests._species
+    _taxa = UnsurePromoteTests._taxa
+    _freshwater_handler = IdentifyTests._freshwater_handler
+    _micropterus_and_snook_handler = IdentifyTests._micropterus_and_snook_handler
+    _combo_wildlife_handler = IdentifyTests._combo_wildlife_handler
+    _taxon_photos = IdentifyTests._taxon_photos
+    _ff30_snook_model_text = IdentifyTests._ff30_snook_model_text
+    _ff30_guess_text = IdentifyTests._ff30_guess_text
+    _ff30_compare_text = IdentifyTests._ff30_compare_text
+    la_reply = staticmethod(IdentifyTests.la_reply)
+    LA_FIRST_PASS = IdentifyTests.LA_FIRST_PASS
+    MORAY_COLD1_TEXT = UnsurePromoteTests.MORAY_COLD1_TEXT
+    GULL_TEXT = UnsurePromoteTests.GULL_TEXT
+    GULL_OFFLIST = UnsurePromoteTests.GULL_OFFLIST
+    BUTTERFLY_TEXT = UnsurePromoteTests.BUTTERFLY_410627272_TEXT
+    GOLDFISH_TEXT = (
+        "Photo quality: good\nCommon name: Goldfish\nScientific name: Carassius auratus\n"
+        "Confidence: medium\nCandidate 1: Carassius auratus | Goldfish | medium | a deep orange body and no dorsal spines\n"
+    )
+    FEATURES = (
+        "not_in_region", "inland_off_list", "unsure_promote", "ff28a_color_check",
+        "lookalike", "first_guess", "verify_accept_likely",
+    )
+
+    def setUp(self):
+        UnsurePromoteTests.setUp(self)
+        for name in FF34_ENV:
+            os.environ.pop(name, None)
+
+    def tearDown(self):
+        for name in FF34_ENV:
+            os.environ.pop(name, None)
+        UnsurePromoteTests.tearDown(self)
+
+    def _post(self, headers=None, handler=None, **extra):
+        self.inat_handler = handler or self._taxa
+        fields = dict(debug="1", verify="0", region="sea-of-cortez", lat="24.2", lng="-110.3", sync="1")
+        fields.update(extra)
+        data = {"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")}
+        data.update(fields)
+        return self.client.post("/identify", data=data, content_type="multipart/form-data", headers=headers or {})
+
+    def _json(self, **kwargs):
+        return self._post(**kwargs).get_json()
+
+    def _goldfish(self, headers=None, zero_records=False, **extra):
+        inner = self._freshwater_handler(
+            "Carassius auratus", "Goldfish",
+            [{"name": "Actinopterygii", "rank": "class"}, {"name": "Cyprinidae", "rank": "family"}],
+        )
+
+        def handler(url, params):
+            if zero_records and "observations" in url:
+                return FakeResponse({"total_results": 0, "results": []})
+            return inner(url, params)
+
+        self.inat_handler = handler
+        self.captured["model_text"] = self.GOLDFISH_TEXT
+        data = {
+            "image": (io.BytesIO(jpeg_bytes()), "reef.jpg"), "region": "sea-of-cortez", "sync": "1",
+            "debug": "1", "verify": "0", "discovery": "0",
+        }
+        data.update(extra)
+        return self.client.post("/identify", data=data, content_type="multipart/form-data", headers=headers or {})
+
+    def _eval_headers(self, flags="", token=FF34_TOKEN):
+        headers = {}
+        if token is not None:
+            headers["X-FinFindr-Eval-Token"] = token
+        if flags is not None:
+            headers["X-FinFindr-Eval-Flags"] = flags
+        return headers
+
+    def _enable_override(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN
+
+    def _model_calls(self):
+        return len(self.captured.get("calls") or [])
+
+    # --- Part A: instrumentation -------------------------------------------
+
+    def test_a_meta_has_features_flags_and_final_answer(self):
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        body = self._json()
+        meta = body["meta"]
+        self.assertEqual(set(meta["features"]), set(self.FEATURES))
+        for name, record in meta["features"].items():
+            for key in ("enabled", "fired", "changed", "before", "after", "reason"):
+                self.assertIn(key, record, name)
+            self.assertIsInstance(record["fired"], bool, name)
+            self.assertIsInstance(record["changed"], bool, name)
+            self.assertEqual(set(record["before"]) & {"name", "certainty"}, {"name", "certainty"}, name)
+        self.assertEqual(meta["answer_final"], {
+            "name": body["candidates"][0]["scientific_name"], "certainty": body["certainty"],
+        })
+        self.assertIsInstance(meta["inland_off_list"], bool)
+        self.assertIn("system_fingerprint", meta)
+        self.assertIs(meta["flags"]["UNSURE_PROMOTE"], False)
+        self.assertIs(meta["flags"]["NOT_IN_REGION"], False)
+        self.assertIs(meta["flags"]["EVAL_OVERRIDE"], False)
+        self.assertNotIn("eval_override", meta)
+
+    def test_a_flags_snapshot_is_a_fixed_list_with_no_secrets(self):
+        sentinels = {
+            "XAI_API_KEY": "xai-SENTINEL-KEY-12345",
+            "FINFINDR_EVAL_TOKEN": "SENTINEL-EVAL-TOKEN-67890",
+            "FINFINDR_SECRET_THING": "SENTINEL-OTHER-SECRET",
+        }
+        saved = os.environ.get("XAI_API_KEY")
+        os.environ.update(sentinels)
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        try:
+            self.captured["model_text"] = self.GULL_TEXT
+            body = self._json()
+            dumped = json.dumps(body, sort_keys=True)
+            for value in sentinels.values():
+                self.assertNotIn(value, dumped)
+            flags = body["meta"]["flags"]
+            self.assertEqual(set(flags), {
+                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "VERIFY", "DISCOVERY",
+                "VERIFY_ACCEPT_LIKELY", "MODEL_CACHE", "EVAL_OVERRIDE", "INSTRUMENT", "SCOPE", "RANGE_KM",
+                "RANGE_MAX", "LOOKALIKE_MODEL", "FIRST_GUESS_MODEL", "XAI_SEED", "XAI_TEMPERATURE", "XAI_MODELS",
+            })
+            for value in flags.values():
+                self.assertIsInstance(value, (bool, int, float, str))
+            self.assertIs(flags["EVAL_OVERRIDE"], True)
+            self.assertNotIn("TOKEN", json.dumps(sorted(flags)))
+        finally:
+            os.environ.pop("FINFINDR_SECRET_THING", None)
+            if saved is None:
+                os.environ.pop("XAI_API_KEY", None)
+            else:
+                os.environ["XAI_API_KEY"] = saved
+
+    def test_a_flags_snapshot_reflects_env_values(self):
+        os.environ["FINFINDR_UNSURE_PROMOTE"] = "1"
+        os.environ["FINFINDR_LOOKALIKE_PASS"] = "true"
+        self.captured["model_text"] = self.GULL_TEXT
+        flags = self._json()["meta"]["flags"]
+        self.assertIs(flags["UNSURE_PROMOTE"], True)
+        self.assertIs(flags["LOOKALIKE_PASS"], True)
+        self.assertIs(flags["FIRST_GUESS"], False)
+
+    def test_a_system_fingerprint_is_stored_when_present_and_empty_when_absent(self):
+        self.captured["model_text"] = self.GULL_TEXT
+        self.assertEqual(self._json()["meta"]["system_fingerprint"], "")
+        real = self.fake_post
+
+        def with_fingerprint(url, json=None, **kwargs):
+            response = real(url, json=json, **kwargs)
+            if isinstance(response._payload, dict) and "output" in response._payload:
+                response._payload["system_fingerprint"] = "fp_ff34_test"
+            return response
+
+        with patch("finfindr_server.http.post", side_effect=with_fingerprint):
+            meta = self._json()["meta"]
+        self.assertEqual(meta["system_fingerprint"], "fp_ff34_test")
+        self.assertEqual(meta["model_candidates"]["grok-4.7"]["system_fingerprint"], "fp_ff34_test")
+
+    def test_a_p1_promotion_is_attributed(self):
+        os.environ["FINFINDR_UNSURE_PROMOTE"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        body = self._json()
+        record = body["meta"]["features"]["unsure_promote"]
+        self.assertTrue(record["enabled"])
+        self.assertTrue(record["fired"])
+        self.assertTrue(record["changed"])
+        self.assertEqual(record["path"], "P1")
+        self.assertEqual(record["before"]["certainty"], "unsure")
+        self.assertEqual(record["after"], {"name": "Larus heermanni", "certainty": "likely"})
+        self.assertEqual(body["certainty"], "likely")
+
+    def test_a_p2_color_check_is_attributed_and_flag_off_still_reports_the_clash(self):
+        self.captured["model_text"] = self.MORAY_COLD1_TEXT
+        off = self._json()["meta"]["features"]
+        self.assertFalse(off["unsure_promote"]["changed"])
+        self.assertFalse(off["ff28a_color_check"]["changed"])
+        self.assertTrue(off["ff28a_color_check"]["fired"])  # a clash that comes only from the common name
+        self.assertTrue(off["ff28a_color_check"]["clash_with_common_name"])
+        self.assertFalse(off["ff28a_color_check"]["clash_card_only"])
+        self.assertEqual(off["ff28a_color_check"]["reason"], "common_name_only_clash")
+        os.environ["FINFINDR_UNSURE_PROMOTE"] = "1"
+        on = self._json()["meta"]["features"]
+        self.assertTrue(on["ff28a_color_check"]["changed"])
+        self.assertEqual(on["ff28a_color_check"]["before"], {"name": "", "certainty": "unsure"})
+        self.assertEqual(on["ff28a_color_check"]["after"]["name"], "Gymnothorax castaneus")
+        self.assertTrue(on["unsure_promote"]["changed"])
+        self.assertEqual(on["unsure_promote"]["path"], "P2")
+
+    def test_a_lookalike_switch_is_attributed(self):
+        os.environ["FINFINDR_LOOKALIKE_PASS"] = "1"
+        self.captured["model_text"] = self.LA_FIRST_PASS
+        self.captured["lookalike_text"] = self.la_reply("switch", "Microspathodon dorsalis")
+        body = self._json(models="grok-4.7", discovery="0")
+        record = body["meta"]["features"]["lookalike"]
+        self.assertTrue(record["enabled"] and record["fired"] and record["changed"])
+        self.assertEqual(record["before"], {"name": "Stegastes rectifraenum", "certainty": "likely"})
+        self.assertEqual(record["after"], {"name": "Microspathodon dorsalis", "certainty": "likely"})
+        self.assertEqual(record["outcome"], "switch")
+        self.assertEqual(body["meta"]["answer_final"]["name"], "Microspathodon dorsalis")
+
+    def test_a_first_guess_switch_is_attributed(self):
+        os.environ["FINFINDR_FIRST_GUESS"] = "1"
+        self.inat_handler = self._micropterus_and_snook_handler()
+        self.captured["model_text"] = self._ff30_snook_model_text()
+        self.captured["first_guess_text"] = self._ff30_guess_text(
+            "Micropterus salmoides", "Largemouth Bass", "a large mouth and a deep freshwater bass body",
+        )
+        self.captured["first_guess_compare_text"] = self._ff30_compare_text(
+            "lookalike", "Centropomus viridis", "a dark lateral line that runs to the edge of the tail",
+        )
+        data = {
+            "image": (io.BytesIO(jpeg_bytes()), "reef.jpg"), "region": "sea-of-cortez", "sync": "1", "debug": "1",
+            "verify": "0", "discovery": "0", "models": "grok-4.7", "not_in_region": "1",
+        }
+        body = self.client.post("/identify", data=data, content_type="multipart/form-data").get_json()
+        record = body["meta"]["features"]["first_guess"]
+        self.assertTrue(record["enabled"])
+        self.assertTrue(record["fired"])
+        self.assertEqual(record["outcome"], "lookalike")
+        self.assertEqual(body["meta"]["first_guess"]["outcome"], "lookalike")
+        self.assertEqual(record["after"]["name"], body["candidates"][0]["scientific_name"])
+        self.assertEqual(record["before"]["name"], "Centropomus viridis")
+
+    def test_a_not_in_region_and_inland_off_list_are_attributed(self):
+        os.environ["FINFINDR_NOT_IN_REGION"] = "1"
+        body = self._goldfish(zero_records=True, lat="24.2", lng="-110.3", discovery="1").get_json()
+        self.assertIn("not_in_region", body)
+        meta = body["meta"]
+        self.assertIs(meta["inland_off_list"], True)
+        nir = meta["features"]["not_in_region"]
+        self.assertTrue(nir["fired"] and nir["changed"])
+        self.assertEqual(nir["reason"], "attached")
+        self.assertIs(nir["before"]["note"], False)
+        self.assertIs(nir["after"]["note"], True)
+        self.assertIs(nir["worms_freshwater"], True)
+        inland = meta["features"]["inland_off_list"]
+        self.assertTrue(inland["fired"])
+        self.assertEqual(inland["before"]["certainty"], "unsure")
+        self.assertEqual(inland["after"]["certainty"], "likely")
+        self.assertTrue(inland["changed"])
+        self.assertEqual(inland["reason"], "inland_skips_forced_unsure")
+        os.environ.pop("FINFINDR_NOT_IN_REGION")
+        off = self._goldfish(zero_records=True, lat="24.2", lng="-110.3", discovery="1").get_json()["meta"]
+        self.assertIs(off["inland_off_list"], False)
+        self.assertFalse(off["features"]["not_in_region"]["enabled"])
+        self.assertFalse(off["features"]["inland_off_list"]["changed"])
+
+    LONE_TANG = (
+        "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\n"
+        "Confidence: high\nNotes: A surgeonfish.\n"
+    )
+
+    def _verify_post(self, certainty):
+        self.inat_handler = self._taxon_photos
+        self.captured["model_text"] = self.LONE_TANG
+        self.captured["verify_text"] = f"Decision: Zebrasoma xanthurum\nCertainty: {certainty}\nTrait: yellow tail\n"
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+        return self.post_photo(lat="24.2", lng="-110.3").get_json()
+
+    def test_a_verify_accept_likely_is_attributed(self):
+        hedged = self._verify_post("likely")
+        self.assertEqual(hedged["meta"]["verify_pass_via"], "likely")
+        record = hedged["meta"]["features"]["verify_accept_likely"]
+        self.assertTrue(record["enabled"] and record["fired"] and record["changed"])
+        self.assertEqual(record["before"], {"name": "Zebrasoma xanthurum", "certainty": "unsure"})  # off-list: forced unsure before the verifier
+        self.assertEqual(record["after"], {"name": "Zebrasoma xanthurum", "certainty": "confident"})
+        self.assertEqual(hedged["certainty"], "confident")
+        strict = self._verify_post("confident")["meta"]["features"]["verify_accept_likely"]
+        self.assertFalse(strict["changed"])
+        self.assertEqual(strict["reason"], "strict_pass")
+        os.environ["FINFINDR_VERIFY_ACCEPT_LIKELY"] = "0"
+        try:
+            off = self._verify_post("likely")
+        finally:
+            os.environ.pop("FINFINDR_VERIFY_ACCEPT_LIKELY", None)
+        self.assertNotEqual(off["certainty"], "confident")
+        self.assertFalse(off["meta"]["features"]["verify_accept_likely"]["enabled"])
+        self.assertFalse(off["meta"]["features"]["verify_accept_likely"]["fired"])
+
+    def _scenarios(self):
+        """(label, env, setup, extra form fields) covering every instrumented path."""
+        def gull(self_):
+            self_.captured["model_text"] = self_.GULL_TEXT
+            self_.captured["offlist_text"] = self_.GULL_OFFLIST
+
+        def moray(self_):
+            self_.captured["model_text"] = self_.MORAY_COLD1_TEXT
+
+        def butterfly(self_):
+            self_.captured["model_text"] = self_.BUTTERFLY_TEXT
+
+        def lookalike(self_):
+            self_.captured["model_text"] = self_.LA_FIRST_PASS
+            self_.captured["lookalike_text"] = self_.la_reply("switch", "Microspathodon dorsalis")
+
+        def default(self_):
+            self_.captured.pop("model_text", None)
+
+        def verified(self_):
+            self_.captured["model_text"] = self_.LONE_TANG
+            self_.captured["verify_text"] = "Decision: Zebrasoma xanthurum\nCertainty: likely\nTrait: yellow tail\n"
+            finfindr_server._PHOTO_CACHE.clear()
+            finfindr_server._INAT_JSON_CACHE.clear()
+
+        return [
+            ("default", {}, default, {}),
+            ("gull-off", {}, gull, {}),
+            ("gull-promote", {"FINFINDR_UNSURE_PROMOTE": "1"}, gull, {}),
+            ("moray-promote", {"FINFINDR_UNSURE_PROMOTE": "1"}, moray, {}),
+            ("butterfly-promote", {"FINFINDR_UNSURE_PROMOTE": "1"}, butterfly, {}),
+            ("lookalike-switch", {"FINFINDR_LOOKALIKE_PASS": "1"}, lookalike, {"models": "grok-4.7"}),
+            ("verify-likely", {}, verified, {"verify": "1", "handler": self._taxon_photos}),
+        ]
+
+    def test_a_answers_are_identical_with_instrumentation_on_and_off(self):
+        for label, env, setup, extra in self._scenarios():
+            results = {}
+            for instrument in ("0", "1"):
+                for name in FF34_ENV:
+                    os.environ.pop(name, None)
+                os.environ.update(env)
+                os.environ["FINFINDR_INSTRUMENT"] = instrument
+                self.captured["calls"] = []
+                self.captured.pop("lookalike_calls", None)
+                setup(self)
+                body = self._json(**extra)
+                results[instrument] = (body, self._model_calls())
+            off, on = results["0"], results["1"]
+            self.assertNotIn("features", off[0]["meta"], label)
+            self.assertNotIn("flags", off[0]["meta"], label)
+            self.assertIn("features", on[0]["meta"], label)
+            self.assertEqual(
+                {k: v for k, v in off[0].items() if k != "meta"},
+                {k: v for k, v in on[0].items() if k != "meta"}, label,
+            )
+            self.assertEqual(ff34_strip_meta(off[0]["meta"]), ff34_strip_meta(on[0]["meta"]), label)
+            self.assertEqual(off[1], on[1], label + ": instrumentation must add no model call")
+            self.assertEqual(off[0]["meta"]["model_candidates"].keys(), on[0]["meta"]["model_candidates"].keys())
+
+    def test_a_goldfish_note_is_identical_with_instrumentation_on_and_off(self):
+        os.environ["FINFINDR_NOT_IN_REGION"] = "1"
+        os.environ["FINFINDR_INSTRUMENT"] = "0"
+        off = self._goldfish().get_json()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        on = self._goldfish().get_json()
+        self.assertEqual({k: v for k, v in off.items() if k != "meta"}, {k: v for k, v in on.items() if k != "meta"})
+        self.assertEqual(ff34_strip_meta(off["meta"]), ff34_strip_meta(on["meta"]))
+        self.assertIn("not_in_region", on)
+
+    def test_a_builder_failure_never_changes_the_answer(self):
+        os.environ["FINFINDR_UNSURE_PROMOTE"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        good = self._json()
+        with patch("finfindr_server.build_feature_meta", side_effect=RuntimeError("boom")):
+            broken = self._json()
+        self.assertNotIn("features", broken["meta"])
+        self.assertEqual({k: v for k, v in good.items() if k != "meta"}, {k: v for k, v in broken.items() if k != "meta"})
+        with patch("finfindr_server.flags_snapshot", side_effect=RuntimeError("boom")):
+            broken = self._json()
+        self.assertNotIn("flags", broken["meta"])
+        self.assertEqual({k: v for k, v in good.items() if k != "meta"}, {k: v for k, v in broken.items() if k != "meta"})
+
+    # --- Part B: eval-only override guard tests -----------------------------
+
+    def test_b_refuses_when_env_is_unset(self):
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN  # token set, switch not
+        self.captured["model_text"] = self.GULL_TEXT
+        response = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1"))
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("candidates", response.get_json())
+        self.assertEqual(self._model_calls(), 0)
+        for value in ("0", "true", "yes", "", " 1", "1 "):
+            os.environ["FINFINDR_EVAL_OVERRIDE"] = value
+            response = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1"))
+            self.assertEqual(response.status_code, 403, repr(value))
+        self.assertEqual(self._model_calls(), 0)
+
+    def test_b_refuses_a_missing_or_empty_server_token(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        for server_token in (None, "", "   "):
+            if server_token is None:
+                os.environ.pop("FINFINDR_EVAL_TOKEN", None)
+            else:
+                os.environ["FINFINDR_EVAL_TOKEN"] = server_token
+            for sent in (FF34_TOKEN, "", "   ", None):
+                response = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1", token=sent))
+                self.assertEqual(response.status_code, 403, (server_token, sent))
+        self.assertEqual(self._model_calls(), 0)
+
+    def test_b_refuses_a_bad_or_missing_token(self):
+        self._enable_override()
+        bad = (None, "", "wrong", FF34_TOKEN + "x", FF34_TOKEN[:-1], FF34_TOKEN.upper(), " " + FF34_TOKEN)
+        for sent in bad:
+            response = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1", token=sent))
+            self.assertEqual(response.status_code, 403, repr(sent))
+            self.assertNotIn("candidates", response.get_json())
+        # flags header alone, and a token header alone with a wrong value, are also refused
+        self.assertEqual(self._post(headers={"X-FinFindr-Eval-Flags": "UNSURE_PROMOTE=1"}).status_code, 403)
+        self.assertEqual(self._post(headers={"X-FinFindr-Eval-Token": "nope"}).status_code, 403)
+        self.assertEqual(self._model_calls(), 0)
+
+    def test_b_token_compare_is_constant_time(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        with patch("finfindr_server.hmac.compare_digest", wraps=finfindr_server.hmac.compare_digest) as spy:
+            self.assertEqual(self._post(headers=self._eval_headers("UNSURE_PROMOTE=1", token="wrong")).status_code, 403)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(self._post(headers=self._eval_headers("UNSURE_PROMOTE=1")).status_code, 200)
+            self.assertEqual(spy.call_count, 2)
+        source = open(finfindr_server.__file__, encoding="utf-8").read()
+        self.assertNotIn("== expected", source)
+        self.assertNotIn("== os.environ.get(\"FINFINDR_EVAL_TOKEN\"", source)
+
+    def test_b_refuses_non_allowlisted_flags_and_bad_values(self):
+        self._enable_override()
+        for flags in (
+            "VERIFY=0", "DISCOVERY=0", "FINFINDR_VERIFY=0", "VERIFY_ACCEPT_LIKELY=0", "MODEL_CACHE=0",
+            "EVAL_OVERRIDE=1", "EVAL_TOKEN=x", "XAI_API_KEY=1", "XAI_SEED=5", "LOOKALIKE_MODEL=grok-4",
+            "UNSURE_PROMOTE=2", "UNSURE_PROMOTE=true", "UNSURE_PROMOTE", "UNSURE_PROMOTE=1,VERIFY=0",
+            "UNSURE_PROMOTE=1,UNSURE_PROMOTE=0", "unsure_promote=1;NOT_IN_REGION=1", "=1", "A" * 300,
+        ):
+            response = self._post(headers=self._eval_headers(flags))
+            self.assertEqual(response.status_code, 400, flags)
+            self.assertIn("rejected", response.get_json()["error"], flags)
+        self.assertEqual(self._model_calls(), 0)
+
+    def test_b_the_allowlist_is_exactly_the_four_feature_flags(self):
+        self.assertEqual(
+            set(finfindr_server.EVAL_OVERRIDE_FLAGS),
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS"},
+        )
+        flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
+        self.assertEqual(error, "")
+        self.assertEqual(flags, {"FINFINDR_UNSURE_PROMOTE": True, "FINFINDR_NOT_IN_REGION": False})
+
+    def test_b_logs_flags_and_job_id_but_never_a_token(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        with self.assertLogs("finfindr_server", level="INFO") as logs:
+            sent_bad = "BAD-TOKEN-VALUE-424242"
+            self.assertEqual(self._post(headers=self._eval_headers("UNSURE_PROMOTE=1", token=sent_bad)).status_code, 403)
+            self.assertEqual(self._post(headers=self._eval_headers("VERIFY=0")).status_code, 400)
+            ok = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1,NOT_IN_REGION=0"))
+            self.assertEqual(ok.status_code, 200)
+            # async path: the log line carries the real job id
+            job = self._post(headers=self._eval_headers("LOOKALIKE_PASS=1"), sync="")
+            self.assertEqual(job.status_code, 202)
+            job_id = job.get_json()["job_id"]
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                status = self.client.get("/identify/status/" + job_id).get_json()
+                if status["status"] in ("done", "timeout"):
+                    break
+                time.sleep(0.05)
+        text = "\n".join(logs.output)
+        self.assertNotIn(FF34_TOKEN, text)
+        self.assertNotIn(sent_bad, text)
+        used = [line for line in logs.output if "eval_override used" in line]
+        self.assertEqual(len(used), 2)
+        self.assertIn("job_id=sync flags=NOT_IN_REGION=0,UNSURE_PROMOTE=1", used[0])
+        self.assertIn(f"job_id={job_id} flags=LOOKALIKE_PASS=1", used[1])
+        refused = [line for line in logs.output if "eval_override refused" in line]
+        self.assertEqual(len(refused), 1)
+        self.assertIn("reason=bad_token", refused[0])
+        body = json.dumps(status["result"]) + json.dumps(ok.get_json())
+        self.assertNotIn(FF34_TOKEN, body)
+
+    def test_b_an_allowed_override_works_when_enabled(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        off = self._json()
+        self.assertEqual(off["certainty"], "unsure")
+        on_response = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1"))
+        self.assertEqual(on_response.status_code, 200)
+        on = on_response.get_json()
+        self.assertEqual(on["certainty"], "likely")
+        self.assertEqual(on["meta"]["ff28_decision"]["path"], "P1")
+        self.assertEqual(on["meta"]["eval_override"], {"used": True, "flags": {"UNSURE_PROMOTE": True}, "job_id": ""})
+        self.assertIs(on["meta"]["flags"]["UNSURE_PROMOTE"], False)  # the snapshot is the environment
+        self.assertTrue(on["meta"]["features"]["unsure_promote"]["enabled"])
+        self.assertNotIn("eval_override", off["meta"])
+        # the override also beats the env value and a debug form field, in both directions
+        os.environ["FINFINDR_UNSURE_PROMOTE"] = "1"
+        forced_off = self._json(headers=self._eval_headers("UNSURE_PROMOTE=0"), unsure_promote="1")
+        self.assertEqual(forced_off["certainty"], "unsure")
+        self.assertNotIn("ff28_decision", forced_off["meta"])
+        # it does not leak to the next request
+        again = self._json()
+        self.assertEqual(again["certainty"], "likely")
+        self.assertNotIn("eval_override", again["meta"])
+
+    def test_b_override_works_on_the_async_job_path_and_records_the_job_id(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        job = self._post(headers=self._eval_headers("UNSURE_PROMOTE=1,NOT_IN_REGION=0"), sync="")
+        self.assertEqual(job.status_code, 202)
+        job_id = job.get_json()["job_id"]
+        deadline = time.time() + 8
+        status = None
+        while time.time() < deadline:
+            status = self.client.get("/identify/status/" + job_id).get_json()
+            if status["status"] in ("done", "timeout"):
+                break
+            time.sleep(0.05)
+        result = status["result"]
+        self.assertEqual(result["certainty"], "likely")
+        self.assertEqual(result["meta"]["eval_override"], {
+            "used": True, "flags": {"NOT_IN_REGION": False, "UNSURE_PROMOTE": True}, "job_id": job_id,
+        })
+
+    def test_b_the_override_turns_on_the_not_in_region_note(self):
+        self._enable_override()
+        without = self._goldfish()
+        self.assertNotIn("not_in_region", without.get_json())
+        with_note = self._goldfish(headers=self._eval_headers("NOT_IN_REGION=1")).get_json()
+        self.assertIn("not_in_region", with_note)
+        self.assertEqual(with_note["meta"]["features"]["not_in_region"]["reason"], "attached")
+
+    def test_b_no_behaviour_change_when_the_env_is_unset_and_no_headers_are_sent(self):
+        self.captured["model_text"] = self.GULL_TEXT
+        self.captured["offlist_text"] = self.GULL_OFFLIST
+        plain = self._json()
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN
+        with_token_env = self._json()
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        enabled_no_headers = self._json()
+        for other in (with_token_env, enabled_no_headers):
+            self.assertEqual({k: v for k, v in plain.items() if k != "meta"}, {k: v for k, v in other.items() if k != "meta"})
+            self.assertEqual(ff34_strip_meta(plain["meta"]), ff34_strip_meta(other["meta"]))
+            self.assertNotIn("eval_override", other["meta"])
+        # a form field named like the headers does nothing
+        sneaky = self._json(eval_override="1", eval_flags="UNSURE_PROMOTE=1", _eval_overrides="1")
+        self.assertEqual(sneaky["certainty"], plain["certainty"])
+        self.assertNotIn("eval_override", sneaky["meta"])
+
+    def test_b_the_server_never_reads_the_token_into_meta_or_responses(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        for headers in (self._eval_headers("UNSURE_PROMOTE=1"), self._eval_headers("UNSURE_PROMOTE=1", token="bad")):
+            response = self._post(headers=headers)
+            self.assertNotIn(FF34_TOKEN, response.get_data(as_text=True))
+            self.assertNotIn("bad-token", response.get_data(as_text=True))
