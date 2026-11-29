@@ -3064,6 +3064,35 @@ class IdentifyTests(unittest.TestCase):
         marine_ancestors = finfindr_server.MARINE_SCOPE_ANCESTORS
         self.assertFalse(finfindr_server.LAND_GENERA & marine_ancestors)
 
+    def test_ff36_myotis_is_not_rejected_by_the_table(self):
+        """Myotis vivesi is the Sea of Cortez fish-eating bat. The table must not auto-reject Myotis."""
+        self.assertEqual(finfindr_server.static_land_genus("Myotis vivesi"), "")
+        self.assertEqual(finfindr_server.static_land_genus("Myotis lucifugus"), "")
+        self.assertNotIn("myotis", finfindr_server.LAND_GENERA)
+        self.inat_handler = self._lookup_dead
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            body = self._post_named("Myotis vivesi", "Fish-eating Bat", "a bat over water")
+            self.assertNotEqual(body.get("reason"), "not_marine")
+            self.assertNotIn("land_rule", body["meta"])
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+
+    def test_ff36_falco_is_in_the_land_table(self):
+        self.assertEqual(finfindr_server.static_land_genus("Falco peregrinus"), "falco")
+        self.assertIn("falco", finfindr_server.LAND_GENERA)
+        # Buteogallus stays out pending Fred's answer on osprey-type / coastal raptors.
+        self.assertEqual(finfindr_server.static_land_genus("Buteogallus anthracinus"), "")
+        self.assertNotIn("buteogallus", finfindr_server.LAND_GENERA)
+        self.inat_handler = self._lookup_dead
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            body = self._post_named("Falco peregrinus", "Peregrine Falcon", "pointed wings")
+            self.assertEqual(body.get("reason"), "not_marine")
+            self.assertEqual(body["meta"]["land_rule"], {"fired": True, "genus": "falco"})
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+
     def test_ff36_before_after_dog_with_a_dead_lookup(self):
         """Before: no lookup answer means a named dog is shown (not NOT_MARINE). After: NOT_MARINE."""
         self.inat_handler = self._lookup_dead

@@ -5739,6 +5739,10 @@ def fetch_inat_taxon(scientific):
 # it only ever turns a lookup result of None or True into False for these genera; it never widens scope.
 # Birds are split: wading, sea and shore birds stay in scope (they are not in this table). The table
 # lists land birds only. Marine mammals, marine reptiles and the sea otter / polar bear are never here.
+# Myotis is intentionally omitted: Myotis vivesi is the Sea of Cortez fish-eating bat, so the table
+# must never auto-reject a Myotis name. The existing lookup path is unchanged.
+# Buteogallus is intentionally omitted pending Fred's answer on whether osprey-type / coastal raptors
+# count as water birds. Default: do not reject.
 LAND_NOT_MARINE_FLAG = "FINFINDR_LAND_NOT_MARINE"
 
 LAND_MAMMAL_GENERA = frozenset("""
@@ -5748,14 +5752,14 @@ neogale martes meles ursus equus bos bison ovis capra sus cervus odocoileus alce
 camelus lama vicugna homo rattus mus peromyscus reithrodontomys neotoma sigmodon perognathus
 chaetodipus dipodomys thomomys microtus onychomys sciurus otospermophilus spermophilus ammospermophilus
 neotamias tamias marmota cynomys lepus sylvilagus oryctolagus didelphis dasypus erethizon castor ondatra
-myodes mesocricetus cavia eptesicus myotis antrozous tadarida pipistrellus lasiurus macrotus
+myodes mesocricetus cavia eptesicus antrozous tadarida pipistrellus lasiurus macrotus
 leptonycteris pteropus sorex notiosorex scalopus erinaceus pan gorilla pongo macaca papio alouatta ateles
 cebus loxodonta elephas giraffa ceratotherium diceros tapirus pecari tayassu ovibos oreamnos
 """.split())
 
 LAND_BIRD_GENERA = frozenset("""
 cardinalis pyrrhuloxia passerina pheucticus caracara polyborus falco buteo parabuteo accipiter aquila
-circus elanus buteogallus geranoaetus cathartes coragyps gymnogyps athene bubo tyto megascops glaucidium
+circus elanus geranoaetus cathartes coragyps gymnogyps athene bubo tyto megascops glaucidium
 strix asio corvus pica aphelocoma cyanocitta nucifraga gymnorhinus cyanocorax mimus toxostoma mimodes
 dumetella tyrannus pyrocephalus myiarchus sayornis contopus empidonax streptopelia zenaida columba
 columbina patagioenas leptotila phalaenoptilus chordeiles nyctidromus caprimulgus passer sturnus turdus
