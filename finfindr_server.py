@@ -5387,6 +5387,9 @@ def allowed_scope_names():
     if mode in ("all", "any", "off"):
         return None
     if mode == "marine":
+        # Flag off returns the same object as before this change (byte-for-byte current allow-list).
+        if land_not_marine_enabled():
+            return MARINE_SCOPE_ANCESTORS | WATER_BIRD_SCOPE_ANCESTORS | WATER_BIRD_GENERA
         return MARINE_SCOPE_ANCESTORS
     names = {part.strip().lower() for part in mode.split(",") if part.strip()}
     return names or MARINE_SCOPE_ANCESTORS
@@ -5736,13 +5739,15 @@ def fetch_inat_taxon(scientific):
 # answer, or the model names a subspecies ("Canis lupus familiaris") or an unlisted name, the status
 # is None and the named land animal is shown as UNSURE. With FINFINDR_LAND_NOT_MARINE=1 a fixed,
 # in-code table of clearly terrestrial genera decides before any lookup. It makes no network call, and
-# it only ever turns a lookup result of None or True into False for these genera; it never widens scope.
-# Birds are split: wading, sea and shore birds stay in scope (they are not in this table). The table
-# lists land birds only. Marine mammals, marine reptiles and the sea otter / polar bear are never here.
-# Myotis is intentionally omitted: Myotis vivesi is the Sea of Cortez fish-eating bat, so the table
-# must never auto-reject a Myotis name. The existing lookup path is unchanged.
-# Buteogallus is intentionally omitted pending Fred's answer on whether osprey-type / coastal raptors
-# count as water birds. Default: do not reject.
+# it turns a lookup result of None or True into False for land genera. With the flag on it also
+# widens scope for the water-bird groups below (PO 2026-11-28 8:39 PM ET). Flag off leaves the
+# existing allow-list and lookup path unchanged.
+# Birds are split: wading, sea, shore and the water-bird groups below stay in scope (they are not
+# in the land table). Marine mammals, marine reptiles and the sea otter / polar bear are never here.
+# Myotis is intentionally omitted from the land table: Myotis vivesi is the Sea of Cortez
+# fish-eating bat, so the table must never auto-reject a Myotis name.
+# Buteogallus stays out of the land table and is not rejected by it. It is not added to the
+# water-bird in-scope set (it is a hawk, not an osprey).
 LAND_NOT_MARINE_FLAG = "FINFINDR_LAND_NOT_MARINE"
 
 LAND_MAMMAL_GENERA = frozenset("""
@@ -5785,8 +5790,47 @@ ambystoma batrachoseps scaphiopus spea eleutherodactylus rhinella
 
 LAND_GENERA = LAND_MAMMAL_GENERA | LAND_BIRD_GENERA | LAND_REPTILE_AMPHIBIAN_GENERA
 
-# Never decided by this table, even if a genus above were ever mis-entered: marine mammals and
-# reptiles, sea otter and polar bear, marine iguana, and the wading, sea and shore birds.
+# Water-bird groups that stay in scope when FINFINDR_LAND_NOT_MARINE=1 (PO 2026-11-28 8:39 PM ET).
+# They are not in MARINE_SCOPE_ANCESTORS today, so a resolved iNat lookup currently returns
+# NOT_MARINE. The flag unions this set into the allow-list; flag off does not touch that list.
+# Phalacrocoracidae and Threskiornithidae are already in MARINE_SCOPE_ANCESTORS; they are listed
+# here so the in-scope set is complete if those entries were ever removed.
+WATER_BIRD_SCOPE_ANCESTORS = frozenset({
+    "anatidae", "dendrocygnidae", "anseranatidae",
+    "podicipedidae",
+    "pandionidae", "pandion",
+    "alcedinidae", "cerylidae", "halcyonidae",
+    "rallidae",
+    "phoenicopteridae",
+    "ciconiidae",
+    "gaviidae",
+    "anhingidae",
+    "phalacrocoracidae",
+    "threskiornithidae",
+})
+WATER_BIRD_GENERA = frozenset("""
+anas mareca spatula aix aythya netta branta anser cygnus dendrocygna oxyura lophodytes mergus
+mergellus bucephala clangula somateria melanitta histionicus cairina tadorna alopochen chloephaga
+sarkidiornis callonetta amazonetta biziura malacorhynchus stictonetta cereopsis merganetta
+hymenolaimus neochen oressochen chen anseranas heteronetta nomonyx thalassornis plectropterus
+pteronetta nettapus lophonetta speculanas polysticta camptorhynchus
+podiceps aechmophorus tachybaptus podilymbus rollandia poliocephalus
+pandion
+megaceryle ceryle chloroceryle alcedo halcyon todiramphus ceyx dacelo pelargopsis syma tanysiptera
+ispida corythornis actenoides lacedo
+rallus fulica gallinula porphyrio laterallus porzana zapornia coturnicops rallina aramides
+pardirallus amaurornis gallicrex crex porphyrula mustelirallus amaurolimnas
+phoenicopterus phoeniconaias phoenicoparrus
+ciconia mycteria jabiru anastomus ephippiorhynchus leptoptilos
+gavia
+anhinga
+phalacrocorax urile nannopterum microcarbo gulosus leucocarbo
+eudocimus platalea plegadis threskiornis mesembrinibis theristicus ajaja nipponia bostrychia
+""".split())
+
+# Never decided by the land table, even if a genus above were ever mis-entered: marine mammals and
+# reptiles, sea otter and polar bear, marine iguana, the wading, sea and shore birds, and the
+# water-bird genera that the flag keeps in scope.
 LAND_RULE_KEEP_IN_SCOPE_GENERA = frozenset("""
 enhydra lontra amblyrhynchus zalophus callorhinus eumetopias arctocephalus otaria neophoca phocarctos
 mirounga phoca halichoerus pusa monachus leptonychotes odobenus trichechus dugong tursiops delphinus
@@ -5795,7 +5839,7 @@ natator dermochelys hydrophis laticauda pelamis ardea egretta butorides nycticor
 bubulcus pelecanus fregata sula phalacrocorax larus thalasseus sterna onychoprion phaethon
 haematopus charadrius numenius calidris arenaria actitis tringa limosa eudocimus platalea
 spheniscus diomedea procellaria puffinus oceanodroma hydrobates stercorarius uria cepphus
-""".split())
+""".split()) | WATER_BIRD_GENERA
 LAND_RULE_KEEP_IN_SCOPE_SPECIES = frozenset({"ursus maritimus"})
 
 _NAME_NOISE = re.compile(r"\b(?:cf|aff|sp|spp|nr)\b\.?|[()\[\]?]|\bx\b")
@@ -5814,22 +5858,39 @@ def land_not_marine_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+def _scientific_genus(scientific):
+    cleaned = _NAME_NOISE.sub(" ", (scientific or "").lower())
+    parts = re.findall(r"[a-z]+", cleaned)
+    return (parts[0], parts) if parts else ("", [])
+
+
 def static_land_genus(scientific):
     """The genus when the name is a clearly terrestrial taxon in the FF-36 table, else ''.
 
     Pure string logic: handles a subspecies ("Canis lupus familiaris"), a leading cf., and
     capital letters. Never matches a keep-in-scope genus or Ursus maritimus.
     """
-    cleaned = _NAME_NOISE.sub(" ", (scientific or "").lower())
-    parts = re.findall(r"[a-z]+", cleaned)
-    if not parts:
+    genus, parts = _scientific_genus(scientific)
+    if not genus:
         return ""
-    genus = parts[0]
     if genus in LAND_RULE_KEEP_IN_SCOPE_GENERA:
         return ""
     if len(parts) > 1 and f"{genus} {parts[1]}" in LAND_RULE_KEEP_IN_SCOPE_SPECIES:
         return ""
     return genus if genus in LAND_GENERA else ""
+
+
+def static_water_bird(scientific):
+    """The genus when the name is in the FF-36 water-bird in-scope set, else ''.
+
+    Used only when FINFINDR_LAND_NOT_MARINE is on. Pure string logic; no network.
+    """
+    genus, _parts = _scientific_genus(scientific)
+    if not genus:
+        return ""
+    if genus in WATER_BIRD_GENERA or genus in WATER_BIRD_SCOPE_ANCESTORS:
+        return genus
+    return ""
 
 
 def taxon_in_scope(scientific):
@@ -5839,6 +5900,8 @@ def taxon_in_scope(scientific):
         return True
     if scope_setting() == "marine" and land_not_marine_enabled() and static_land_genus(scientific):
         return False
+    if scope_setting() == "marine" and land_not_marine_enabled() and static_water_bird(scientific):
+        return True
     taxon = fetch_inat_taxon(scientific)
     if taxon:
         status = ancestry_in_scope(taxon, allowed)

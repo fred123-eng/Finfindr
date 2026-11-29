@@ -3063,6 +3063,8 @@ class IdentifyTests(unittest.TestCase):
         self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.LAND_RULE_KEEP_IN_SCOPE_GENERA - {"lontra"})
         marine_ancestors = finfindr_server.MARINE_SCOPE_ANCESTORS
         self.assertFalse(finfindr_server.LAND_GENERA & marine_ancestors)
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_GENERA)
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_SCOPE_ANCESTORS)
 
     def test_ff36_myotis_is_not_rejected_by_the_table(self):
         """Myotis vivesi is the Sea of Cortez fish-eating bat. The table must not auto-reject Myotis."""
@@ -3081,9 +3083,11 @@ class IdentifyTests(unittest.TestCase):
     def test_ff36_falco_is_in_the_land_table(self):
         self.assertEqual(finfindr_server.static_land_genus("Falco peregrinus"), "falco")
         self.assertIn("falco", finfindr_server.LAND_GENERA)
-        # Buteogallus stays out pending Fred's answer on osprey-type / coastal raptors.
+        # Buteogallus stays out of the land table and is not rejected by it (not a water bird).
         self.assertEqual(finfindr_server.static_land_genus("Buteogallus anthracinus"), "")
         self.assertNotIn("buteogallus", finfindr_server.LAND_GENERA)
+        self.assertEqual(finfindr_server.static_water_bird("Buteogallus anthracinus"), "")
+        self.assertNotIn("buteogallus", finfindr_server.WATER_BIRD_GENERA)
         self.inat_handler = self._lookup_dead
         os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
         try:
@@ -3093,7 +3097,78 @@ class IdentifyTests(unittest.TestCase):
         finally:
             os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
 
+    FF36_WATER_BIRD_NAMES = [
+        ("Anas platyrhynchos", "Mallard", "Anatidae"),
+        ("Aechmophorus occidentalis", "Western Grebe", "Podicipedidae"),
+        ("Pandion haliaetus", "Osprey", "Pandionidae"),
+        ("Megaceryle alcyon", "Belted Kingfisher", "Alcedinidae"),
+        ("Fulica americana", "American Coot", "Rallidae"),
+        ("Phoenicopterus ruber", "American Flamingo", "Phoenicopteridae"),
+        ("Mycteria americana", "Wood Stork", "Ciconiidae"),
+        ("Gavia immer", "Common Loon", "Gaviidae"),
+        ("Anhinga anhinga", "Anhinga", "Anhingidae"),
+        ("Nannopterum brasilianum", "Neotropic Cormorant", "Phalacrocoracidae"),
+        ("Plegadis chihi", "White-faced Ibis", "Threskiornithidae"),
+    ]
+
+    def test_ff36_water_bird_set_has_no_overlap_with_the_land_table(self):
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_GENERA)
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_SCOPE_ANCESTORS)
+        self.assertIs(finfindr_server.allowed_scope_names(), finfindr_server.MARINE_SCOPE_ANCESTORS)
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            allowed = finfindr_server.allowed_scope_names()
+            self.assertTrue(finfindr_server.WATER_BIRD_SCOPE_ANCESTORS <= allowed)
+            self.assertTrue(finfindr_server.WATER_BIRD_GENERA <= allowed)
+            self.assertFalse(finfindr_server.LAND_GENERA & allowed)
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertIs(finfindr_server.allowed_scope_names(), finfindr_server.MARINE_SCOPE_ANCESTORS)
+
+    def test_ff36_water_birds_stay_in_scope_with_the_flag_on_and_are_unchanged_with_it_off(self):
+        """Flag off: current allow-list (missing families are NOT_MARINE once the lookup resolves).
+        Flag on: the same names stay in scope. Cormorants and ibises are already in the old list."""
+        already_allowed = {"Phalacrocoracidae", "Threskiornithidae"}
+        for scientific, common, family in self.FF36_WATER_BIRD_NAMES:
+            self.assertEqual(finfindr_server.static_land_genus(scientific), "", scientific)
+            self.assertTrue(finfindr_server.static_water_bird(scientific), scientific)
+            self.inat_handler = self._land_handler(scientific, common, "Aves", [
+                {"name": "Aves", "rank": "class"},
+                {"name": family, "rank": "family"},
+            ])
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+            off = self._post_named(scientific, common, "a water bird")
+            if family in already_allowed:
+                self.assertNotEqual(off.get("reason"), "not_marine", scientific)
+                self.assertEqual(off["candidates"][0]["scientific_name"], scientific)
+            else:
+                self.assertEqual(off.get("reason"), "not_marine", "flag off should keep current rejection for " + scientific)
+            os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+            try:
+                on = self._post_named(scientific, common, "a water bird")
+            finally:
+                os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+            self.assertNotEqual(on.get("reason"), "not_marine", scientific)
+            self.assertEqual(on["candidates"][0]["scientific_name"], scientific)
+            self.assertNotIn("land_rule", on["meta"], scientific)
+
+    def test_ff36_buteogallus_is_not_rejected_by_the_land_table_flag_on_or_off(self):
+        self.assertEqual(finfindr_server.static_land_genus("Buteogallus anthracinus"), "")
+        self.assertEqual(finfindr_server.static_water_bird("Buteogallus anthracinus"), "")
+        self.inat_handler = self._lookup_dead
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        off = self._post_named("Buteogallus anthracinus", "Common Black Hawk", "a coastal raptor")
+        self.assertNotEqual(off.get("reason"), "not_marine")
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            on = self._post_named("Buteogallus anthracinus", "Common Black Hawk", "a coastal raptor")
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertNotEqual(on.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", on["meta"])
+
     def test_ff36_before_after_dog_with_a_dead_lookup(self):
+
         """Before: no lookup answer means a named dog is shown (not NOT_MARINE). After: NOT_MARINE."""
         self.inat_handler = self._lookup_dead
         os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
