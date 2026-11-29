@@ -5730,11 +5730,111 @@ def fetch_inat_taxon(scientific):
     return match
 
 
+# --- FF-36: land animals are NOT_MARINE (attempted change, flag-gated, default OFF) ---------------
+# Fred: dogs, cats and other land animals always get NOT_MARINE. Today the gate depends on a live
+# iNaturalist taxon lookup that must resolve the named species' ancestors. When that lookup does not
+# answer, or the model names a subspecies ("Canis lupus familiaris") or an unlisted name, the status
+# is None and the named land animal is shown as UNSURE. With FINFINDR_LAND_NOT_MARINE=1 a fixed,
+# in-code table of clearly terrestrial genera decides before any lookup. It makes no network call, and
+# it only ever turns a lookup result of None or True into False for these genera; it never widens scope.
+# Birds are split: wading, sea and shore birds stay in scope (they are not in this table). The table
+# lists land birds only. Marine mammals, marine reptiles and the sea otter / polar bear are never here.
+LAND_NOT_MARINE_FLAG = "FINFINDR_LAND_NOT_MARINE"
+
+LAND_MAMMAL_GENERA = frozenset("""
+canis vulpes urocyon lycalopex cuon lycaon felis lynx puma panthera leopardus herpailurus acinonyx
+neofelis prionailurus caracal procyon nasua bassariscus mephitis spilogale conepatus taxidea mustela
+neogale martes meles ursus equus bos bison ovis capra sus cervus odocoileus alces rangifer antilocapra
+camelus lama vicugna homo rattus mus peromyscus reithrodontomys neotoma sigmodon perognathus
+chaetodipus dipodomys thomomys microtus onychomys sciurus otospermophilus spermophilus ammospermophilus
+neotamias tamias marmota cynomys lepus sylvilagus oryctolagus didelphis dasypus erethizon castor ondatra
+myodes mesocricetus cavia eptesicus myotis antrozous tadarida pipistrellus lasiurus macrotus
+leptonycteris pteropus sorex notiosorex scalopus erinaceus pan gorilla pongo macaca papio alouatta ateles
+cebus loxodonta elephas giraffa ceratotherium diceros tapirus pecari tayassu ovibos oreamnos
+""".split())
+
+LAND_BIRD_GENERA = frozenset("""
+cardinalis pyrrhuloxia passerina pheucticus caracara polyborus falco buteo parabuteo accipiter aquila
+circus elanus buteogallus geranoaetus cathartes coragyps gymnogyps athene bubo tyto megascops glaucidium
+strix asio corvus pica aphelocoma cyanocitta nucifraga gymnorhinus cyanocorax mimus toxostoma mimodes
+dumetella tyrannus pyrocephalus myiarchus sayornis contopus empidonax streptopelia zenaida columba
+columbina patagioenas leptotila phalaenoptilus chordeiles nyctidromus caprimulgus passer sturnus turdus
+sialia hirundo petrochelidon progne tachycineta stelgidopteryx riparia polioptila auriparus psaltriparus
+baeolophus poecile thryomanes campylorhynchus troglodytes catherpes vireo icterus molothrus agelaius
+sturnella quiscalus euphagus haemorhous spinus carduelis carpodacus melozone pipilo aimophila peucaea
+spizella zonotrichia junco melospiza passerculus ammodramus amphispiza chondestes calamospiza setophaga
+cardellina geothlypis oreothlypis leiothlypis mniotilta seiurus parkesia icteria piranga phainopepla
+bombycilla lanius regulus sitta certhia dryobates melanerpes colaptes sphyrapicus dryocopus gallus
+meleagris callipepla colinus phasianus numida pavo struthio dromaius amazilia calypte archilochus
+selasphorus cynanthus basilinna eugenes psittacara amazona eupsittula cacatua melopsittacus geococcyx
+coccyzus crotophaga cyanocompsa volatinia sporophila saltator eremophila alauda anthus ptiliogonys
+cyrtonyx dendragapus centrocercus tympanuchus bonasa
+""".split())
+
+LAND_REPTILE_AMPHIBIAN_GENERA = frozenset("""
+sceloporus uta urosaurus phrynosoma aspidoscelis cnemidophorus callisaurus dipsosaurus ctenosaura
+sauromalus coleonyx gambelia crotaphytus anolis iguana heloderma crotalus pituophis masticophis coluber
+lampropeltis thamnophis hypsiglena arizona salvadora rhinocheilus phyllorhynchus trimorphodon bogertophis
+elgaria xantusia hemidactylus gopherus terrapene anaxyrus bufo incilius hyla pseudacris lithobates rana
+ambystoma batrachoseps scaphiopus spea eleutherodactylus rhinella
+""".split())
+
+LAND_GENERA = LAND_MAMMAL_GENERA | LAND_BIRD_GENERA | LAND_REPTILE_AMPHIBIAN_GENERA
+
+# Never decided by this table, even if a genus above were ever mis-entered: marine mammals and
+# reptiles, sea otter and polar bear, marine iguana, and the wading, sea and shore birds.
+LAND_RULE_KEEP_IN_SCOPE_GENERA = frozenset("""
+enhydra lontra amblyrhynchus zalophus callorhinus eumetopias arctocephalus otaria neophoca phocarctos
+mirounga phoca halichoerus pusa monachus leptonychotes odobenus trichechus dugong tursiops delphinus
+orcinus megaptera balaenoptera eschrichtius physeter chelonia caretta eretmochelys lepidochelys
+natator dermochelys hydrophis laticauda pelamis ardea egretta butorides nycticorax nyctanassa
+bubulcus pelecanus fregata sula phalacrocorax larus thalasseus sterna onychoprion phaethon
+haematopus charadrius numenius calidris arenaria actitis tringa limosa eudocimus platalea
+spheniscus diomedea procellaria puffinus oceanodroma hydrobates stercorarius uria cepphus
+""".split())
+LAND_RULE_KEEP_IN_SCOPE_SPECIES = frozenset({"ursus maritimus"})
+
+_NAME_NOISE = re.compile(r"\b(?:cf|aff|sp|spp|nr)\b\.?|[()\[\]?]|\bx\b")
+
+
+def land_not_marine_enabled():
+    """FINFINDR_LAND_NOT_MARINE=1 turns the FF-36 land table on. Default OFF.
+
+    This is a design change. An authorised eval request may set it for one request
+    through the eval flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(LAND_NOT_MARINE_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(LAND_NOT_MARINE_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def static_land_genus(scientific):
+    """The genus when the name is a clearly terrestrial taxon in the FF-36 table, else ''.
+
+    Pure string logic: handles a subspecies ("Canis lupus familiaris"), a leading cf., and
+    capital letters. Never matches a keep-in-scope genus or Ursus maritimus.
+    """
+    cleaned = _NAME_NOISE.sub(" ", (scientific or "").lower())
+    parts = re.findall(r"[a-z]+", cleaned)
+    if not parts:
+        return ""
+    genus = parts[0]
+    if genus in LAND_RULE_KEEP_IN_SCOPE_GENERA:
+        return ""
+    if len(parts) > 1 and f"{genus} {parts[1]}" in LAND_RULE_KEEP_IN_SCOPE_SPECIES:
+        return ""
+    return genus if genus in LAND_GENERA else ""
+
+
 def taxon_in_scope(scientific):
     """True in scope, False for a clearly non-marine animal, None if unknown."""
     allowed = allowed_scope_names()
     if allowed is None:
         return True
+    if scope_setting() == "marine" and land_not_marine_enabled() and static_land_genus(scientific):
+        return False
     taxon = fetch_inat_taxon(scientific)
     if taxon:
         status = ancestry_in_scope(taxon, allowed)
@@ -5920,7 +6020,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6030,6 +6130,7 @@ def flags_snapshot():
             "NOT_IN_REGION": not_in_region_enabled(),
             "LOOKALIKE_PASS": lookalike_enabled(),
             "FIRST_GUESS": first_guess_enabled(),
+            "LAND_NOT_MARINE": land_not_marine_enabled(),
             "VERIFY": verification_enabled(False, None),
             "DISCOVERY": discovery_enabled(False, None),
             "VERIFY_ACCEPT_LIKELY": verify_accepts_likely(),
@@ -6829,7 +6930,14 @@ def _identify_with_nature(
     photo_issue = _field_value(text, "Photo issue")
     parsed_candidates = result.get("candidates") or parse_model_candidates(text)
     # Gate 1. A no stops here. A yes does not mark the identification down.
-    if not result.get("photo_usable", photo_is_usable(photo_quality, photo_issue)):
+    # FF-36 (flag, default OFF): a poor photo whose top named taxon is in the land table is still
+    # NOT_MARINE. The name comes from the reply the model already gave; no lookup is made.
+    photo_ok = result.get("photo_usable", photo_is_usable(photo_quality, photo_issue))
+    land_named_unusable = bool(
+        not photo_ok and land_not_marine_enabled() and scope_setting() == "marine" and parsed_candidates
+        and static_land_genus(parsed_candidates[0].get("scientific_name"))
+    )
+    if not photo_ok and not land_named_unusable:
         meta = _identification_meta(
             mode, sent, available, truncated, source, list_fetch_ms, model_ms,
             tokens, token_source, answered, image_px, fallback_used, attempts,
@@ -6859,7 +6967,8 @@ def _identify_with_nature(
             meta=meta,
         ))
     off_list_proposed = sum(1 for item in parsed_candidates if item.get("off_list"))
-    candidates = _prepare_off_list_candidates(parsed_candidates, species)
+    # A land-table name on a poor photo skips the off-list name lookup (no new external call).
+    candidates = list(parsed_candidates) if land_named_unusable else _prepare_off_list_candidates(parsed_candidates, species)
     off_list_kept = sum(1 for item in candidates if item.get("off_list"))
     app.logger.info("off_list_proposed=%s off_list_kept=%s", off_list_proposed, off_list_kept)
     # Gate 2. Resolved non-marine ancestry stops. Unresolved ancestry does not.
@@ -6877,6 +6986,8 @@ def _identify_with_nature(
         meta["off_list_kept"] = off_list_kept
         meta["evidence"] = ["not_marine"]
         apply_verify_rates(meta, False, False, 0, 0, "not_marine")
+        if named and land_not_marine_enabled() and scope_setting() == "marine" and static_land_genus(named):
+            meta["land_rule"] = {"fired": True, "genus": static_land_genus(named)}
         _apply_model_bundle(meta, result, final_source_for(candidates[0] if candidates else None))
         meta = stamp_meta(meta, request_started)
         if fg_decision is not None:
