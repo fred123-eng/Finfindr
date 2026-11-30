@@ -1,8 +1,10 @@
 """Route and prompt checks for regional identification. No live xAI or iNaturalist calls."""
 
 import base64
+import datetime
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -5692,7 +5694,7 @@ FF34_ENV = (
     "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE", "FINFINDR_TRAIT_HINTS",
 )
 FF34_TOKEN = "ff34-test-token-8c1f6a0d"
-FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
+FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^call_timing$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
 
 
 def ff34_strip_meta(value):
@@ -6534,3 +6536,299 @@ class TraitHintsRequestTests(unittest.TestCase):
         self.assertNotIn("Regional look-alikes in the eastern Pacific", prompt)
         for phrase in self.HINT_ONLY_PHRASES:
             self.assertNotIn(phrase, prompt)
+
+
+CALL_TIMING_SENTINEL = "SENTINEL_SECRET_KEY_9f3a7c21"
+
+
+class CallTimingTests(unittest.TestCase):
+    """Log-only model-call timing. Fields are always present. No live network."""
+
+    def setUp(self):
+        os.environ["FINFINDR_MODEL_CACHE"] = "0"
+        finfindr_server.clear_model_cache()
+        finfindr_server.begin_request_stats()
+
+    def tearDown(self):
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            live = [
+                t for t in threading.enumerate()
+                if t.name.startswith("finfindr-") and t is not threading.current_thread()
+            ]
+            if not live:
+                break
+            time.sleep(0.02)
+
+    def _success_payload(self):
+        return {
+            "id": "resp_timing_test_001",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {
+                "input_tokens": 111,
+                "output_tokens": 22,
+                "total_tokens": 133,
+                "output_tokens_details": {"reasoning_tokens": 7},
+            },
+        }
+
+    def _success_response(self, hooks=None, request_id="req_from_header_abc"):
+        resp = FakeResponse(self._success_payload())
+        resp.elapsed = datetime.timedelta(milliseconds=1250)
+        resp.headers = {
+            "x-request-id": request_id,
+            "Authorization": "Bearer %s" % CALL_TIMING_SENTINEL,
+            "x-api-key": CALL_TIMING_SENTINEL,
+        }
+        resp.content = resp.text.encode("utf-8")
+        for hook in ((hooks or {}).get("response") or []):
+            hook(resp)
+        return resp
+
+    def _assert_timing_shape(self, timing, *, error=None):
+        self.assertIsInstance(timing, dict)
+        for key in (
+            "role", "model", "ms", "headers_ms", "headers_arrived", "response_bytes_arrived",
+            "prompt_tokens", "completion_tokens", "reasoning_tokens", "request_id",
+            "jpeg_bytes_sent", "image_b64_len", "image_px", "http_tries",
+        ):
+            self.assertIn(key, timing)
+        if error:
+            self.assertEqual(timing.get("error"), error)
+        blob = json.dumps(timing)
+        self.assertNotIn(CALL_TIMING_SENTINEL, blob)
+        self.assertNotIn("Bearer ", blob)
+        self.assertNotIn("Authorization", blob)
+
+    def test_timing_fields_present_on_success(self):
+        posted = {}
+
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            posted["url"] = url
+            posted["json"] = json
+            posted["headers"] = headers
+            posted["timeout"] = timeout
+            posted["hooks"] = hooks
+            return self._success_response(hooks)
+
+        jpeg = jpeg_bytes(80, 60)
+        prompt = "name the animal"
+        with patch("finfindr_server.http.post", side_effect=fake_post):
+            result = finfindr_server._call_vision_model(
+                jpeg, prompt, "grok-4.7", 5.0, CALL_TIMING_SENTINEL, role="identify",
+            )
+        self.assertTrue(result["ok"])
+        timing = result["timing"]
+        self._assert_timing_shape(timing)
+        self.assertEqual(timing["role"], "identify")
+        self.assertEqual(timing["model"], "grok-4.7")
+        self.assertTrue(timing["headers_arrived"])
+        self.assertTrue(timing["response_bytes_arrived"])
+        self.assertEqual(timing["headers_ms"], 1250)
+        self.assertEqual(timing["prompt_tokens"], 111)
+        self.assertEqual(timing["completion_tokens"], 22)
+        self.assertEqual(timing["reasoning_tokens"], 7)
+        self.assertEqual(timing["request_id"], "req_from_header_abc")
+        self.assertEqual(timing["jpeg_bytes_sent"], len(jpeg))
+        self.assertEqual(timing["image_b64_len"], len(base64.b64encode(jpeg)))
+        self.assertEqual(timing["image_px"], "80x60")
+        self.assertGreaterEqual(timing["http_tries"], 1)
+        self.assertIsInstance(timing["ms"], int)
+        self.assertGreaterEqual(timing["ms"], 0)
+        recorded = finfindr_server.recorded_call_timing()
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["request_id"], "req_from_header_abc")
+
+    def test_timing_fields_present_on_timeout(self):
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            raise requests.Timeout("no reply")
+
+        jpeg = jpeg_bytes()
+        with patch("finfindr_server.http.post", side_effect=fake_post):
+            result = finfindr_server._call_vision_model(
+                jpeg, "prompt", "grok-4.7", 0.5, CALL_TIMING_SENTINEL, role="identify",
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "timeout")
+        timing = result["timing"]
+        self._assert_timing_shape(timing, error="timeout")
+        self.assertFalse(timing["headers_arrived"])
+        self.assertFalse(timing["response_bytes_arrived"])
+        self.assertIsNone(timing["headers_ms"])
+        self.assertIsNone(timing["request_id"])
+        self.assertIsNone(timing["prompt_tokens"])
+        self.assertIsNone(timing["completion_tokens"])
+        self.assertIsInstance(timing["ms"], int)
+        self.assertGreaterEqual(timing["ms"], 0)
+        self.assertEqual(timing["jpeg_bytes_sent"], len(jpeg))
+        self.assertEqual(timing["image_px"], "80x60")
+
+    def test_timing_fields_present_on_http_error(self):
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            resp = FakeResponse({"error": "upstream", "id": "req_error_77"}, status=502)
+            resp.elapsed = datetime.timedelta(milliseconds=80)
+            resp.headers = {"x-request-id": "req_error_77"}
+            resp.content = resp.text.encode("utf-8")
+            for hook in ((hooks or {}).get("response") or []):
+                hook(resp)
+            return resp
+
+        with patch("finfindr_server.http.post", side_effect=fake_post):
+            result = finfindr_server._call_vision_model(
+                jpeg_bytes(), "prompt", "grok-4.7", 5.0, CALL_TIMING_SENTINEL, role="identify",
+            )
+        self.assertFalse(result["ok"])
+        timing = result["timing"]
+        self._assert_timing_shape(timing, error="http_502")
+        self.assertTrue(timing["headers_arrived"])
+        self.assertTrue(timing["response_bytes_arrived"])
+        self.assertEqual(timing["headers_ms"], 80)
+        self.assertEqual(timing["request_id"], "req_error_77")
+
+    def test_request_body_is_unchanged_by_timing_hooks(self):
+        posted = {}
+
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            posted["url"] = url
+            posted["json"] = json
+            posted["headers"] = dict(headers or {})
+            posted["timeout"] = timeout
+            posted["kwargs"] = kwargs
+            return self._success_response(hooks)
+
+        jpeg = jpeg_bytes(80, 60)
+        prompt = "identify this fish"
+        expected = finfindr_server._vision_payload(jpeg, prompt, "grok-4.7")
+        with patch("finfindr_server.http.post", side_effect=fake_post):
+            finfindr_server._call_vision_model_once(
+                jpeg, prompt, "grok-4.7", 8.0, CALL_TIMING_SENTINEL,
+            )
+        self.assertEqual(posted["url"], "https://api.x.ai/v1/responses")
+        self.assertEqual(posted["json"], expected)
+        self.assertEqual(json.dumps(posted["json"], sort_keys=True), json.dumps(expected, sort_keys=True))
+        self.assertNotIn("hooks", posted["json"])
+        self.assertNotIn("Authorization", posted["json"])
+        self.assertEqual(posted["timeout"], 8.0)
+        # The auth header is sent, as before, and is not part of the JSON body.
+        self.assertEqual(posted["headers"]["Authorization"], "Bearer %s" % CALL_TIMING_SENTINEL)
+        self.assertEqual(posted["headers"]["Content-Type"], "application/json")
+
+    def test_meta_and_logs_never_contain_api_key_or_auth_header(self):
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            # A poisoned body id equal to the key must not be copied.
+            payload = self._success_payload()
+            payload["id"] = CALL_TIMING_SENTINEL
+            resp = FakeResponse(payload)
+            resp.elapsed = datetime.timedelta(milliseconds=10)
+            resp.headers = {
+                "x-request-id": "req_clean_only",
+                "Authorization": "Bearer %s" % CALL_TIMING_SENTINEL,
+            }
+            resp.content = resp.text.encode("utf-8")
+            for hook in ((hooks or {}).get("response") or []):
+                hook(resp)
+            return resp
+
+        captured_logs = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                captured_logs.append(self.format(record))
+
+        handler = _Capture()
+        handler.setLevel(logging.DEBUG)
+        loggers = [logging.getLogger(), finfindr_server.app.logger]
+        for logger in loggers:
+            logger.addHandler(handler)
+        try:
+            with patch("finfindr_server.http.post", side_effect=fake_post):
+                result = finfindr_server._call_vision_model(
+                    jpeg_bytes(), "prompt", "grok-4.7", 5.0, CALL_TIMING_SENTINEL, role="identify",
+                )
+        finally:
+            for logger in loggers:
+                logger.removeHandler(handler)
+        self.assertEqual(result["timing"]["request_id"], "req_clean_only")
+        # Meta/timing only: the raw model body is not copied into timing or logs.
+        dumped = json.dumps({"timing": result["timing"], "call_timing": finfindr_server.recorded_call_timing()}, default=str)
+        log_text = "\n".join(captured_logs)
+        for blob in (dumped, log_text):
+            self.assertNotIn(CALL_TIMING_SENTINEL, blob)
+            self.assertNotIn("Bearer ", blob)
+            self.assertNotIn("Authorization", blob)
+
+    def test_wall_timeout_after_headers_records_arrival_without_body(self):
+        started_hook = threading.Event()
+
+        def fake_post(url, json=None, headers=None, timeout=None, hooks=None, **kwargs):
+            resp = FakeResponse(self._success_payload())
+            resp.elapsed = datetime.timedelta(milliseconds=400)
+            resp.headers = {"x-request-id": "req_hang_after_headers"}
+            for hook in ((hooks or {}).get("response") or []):
+                hook(resp)
+            started_hook.set()
+            time.sleep(2.0)
+            return resp
+
+        with patch("finfindr_server.http.post", side_effect=fake_post):
+            result = finfindr_server._call_vision_model(
+                jpeg_bytes(), "prompt", "grok-4.7", 0.4, CALL_TIMING_SENTINEL, role="identify",
+            )
+        self.assertTrue(started_hook.is_set())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "timeout")
+        timing = result["timing"]
+        self._assert_timing_shape(timing, error="timeout")
+        self.assertTrue(timing["headers_arrived"])
+        self.assertFalse(timing["response_bytes_arrived"])
+        self.assertEqual(timing["headers_ms"], 400)
+        self.assertEqual(timing["request_id"], "req_hang_after_headers")
+        self.assertIsInstance(timing["ms"], int)
+        self.assertGreaterEqual(timing["ms"], 400)
+
+
+class CallTimingIdentifyTests(unittest.TestCase):
+    """Timing fields appear on the identify result meta. Reuses IdentifyTests' fakes, not its tests."""
+
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+
+    def setUp(self):
+        IdentifyTests.setUp(self)
+
+    def tearDown(self):
+        IdentifyTests.tearDown(self)
+
+    def test_identify_meta_has_call_timing_and_attempt_timing(self):
+        body = self.post_photo().get_json()
+        self.assertIn("call_timing", body["meta"])
+        self.assertIsInstance(body["meta"]["call_timing"], list)
+        self.assertGreaterEqual(len(body["meta"]["call_timing"]), 1)
+        self.assertGreaterEqual(len(body["meta"]["attempts"]), 1)
+        for entry in body["meta"]["call_timing"]:
+            for key in (
+                "role", "model", "ms", "headers_ms", "headers_arrived", "response_bytes_arrived",
+                "prompt_tokens", "completion_tokens", "reasoning_tokens", "request_id",
+                "jpeg_bytes_sent", "image_b64_len", "image_px", "http_tries",
+            ):
+                self.assertIn(key, entry)
+            self.assertIsInstance(entry["jpeg_bytes_sent"], int)
+            self.assertGreater(entry["jpeg_bytes_sent"], 0)
+            self.assertIsInstance(entry["image_b64_len"], int)
+            self.assertGreaterEqual(entry["image_b64_len"], entry["jpeg_bytes_sent"])
+            self.assertRegex(entry["image_px"], r"^\d+x\d+$")
+            self.assertNotIn(os.environ.get("XAI_API_KEY", "test-key"), json.dumps(entry))
+        for attempt in body["meta"]["attempts"]:
+            self.assertIn("timing", attempt)
+            self.assertEqual(attempt["timing"]["model"], attempt["model"])
+            self.assertEqual(attempt["timing"]["ms"], attempt["ms"])
+
+    def test_identify_logs_and_meta_omit_the_api_key(self):
+        os.environ["XAI_API_KEY"] = CALL_TIMING_SENTINEL
+        with self.assertLogs(finfindr_server.app.logger, level="INFO") as logs:
+            response = self.post_photo()
+        body = response.get_json()
+        text = response.get_data(as_text=True) + "\n" + "\n".join(logs.output)
+        self.assertNotIn(CALL_TIMING_SENTINEL, text)
+        self.assertNotIn(CALL_TIMING_SENTINEL, json.dumps(body))

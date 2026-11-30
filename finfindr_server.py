@@ -2408,6 +2408,7 @@ def call_time_left():
 def begin_request_stats():
     stats = {"external_calls": 0, "inat_throttled": 0, "lock": threading.Lock()}
     _REQUEST_STATS.set(stats)
+    _CALL_TIMING.set({"lock": stats["lock"], "calls": []})
     return stats
 
 
@@ -3066,19 +3067,257 @@ def _log_identification(region_id, meta):
     app.logger.info(line, *args)
 
 
-def _attempt_record(model, elapsed_ms, ok, error=None):
+
+# Log-only model-call timing (always on). Does not change the request body, timeouts,
+# retries, or prompts. headers_ms is requests.Response.elapsed: send → response
+# headers received. The xAI call is not streamed; true body-TTFB is not measured,
+# because enabling stream=True would change client timeout/read behaviour.
+_CALL_TIMING = contextvars.ContextVar("finfindr_call_timing", default=None)
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._+:-]{1,200}$")
+_REQUEST_ID_HEADERS = ("x-request-id", "request-id", "x-openai-request-id")
+
+
+def _jpeg_pixel_size(jpeg_bytes):
+    """WxH of the JPEG actually sent, or '' if it cannot be read."""
+    if not jpeg_bytes:
+        return ""
+    try:
+        with Image.open(BytesIO(jpeg_bytes)) as img:
+            width, height = img.size
+        return f"{width}x{height}"
+    except Exception:
+        return ""
+
+
+def _image_b64_len(jpeg_bytes):
+    return len(base64.b64encode(jpeg_bytes or b""))
+
+
+def _new_call_timing(jpeg_bytes, model="", role=""):
+    return {
+        "role": role or "",
+        "model": model or "",
+        "ms": None,
+        "headers_ms": None,
+        "headers_arrived": False,
+        "response_bytes_arrived": False,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "request_id": None,
+        "jpeg_bytes_sent": len(jpeg_bytes or b""),
+        "image_b64_len": _image_b64_len(jpeg_bytes),
+        "image_px": _jpeg_pixel_size(jpeg_bytes),
+        "http_tries": 0,
+    }
+
+
+def _safe_request_id(value, api_key=""):
+    """Provider request id only. Never an Authorization value, API key, or token."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 200:
+        return None
+    if text.lower().startswith("bearer "):
+        return None
+    if "authorization" in text.lower():
+        return None
+    key = api_key or ""
+    if key and key in text:
+        return None
+    if not _REQUEST_ID_RE.match(text):
+        return None
+    return text
+
+
+def _request_id_from_headers(resp, api_key=""):
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if getter is None:
+        return None
+    for name in _REQUEST_ID_HEADERS:
+        try:
+            raw = getter(name)
+        except Exception:
+            raw = None
+        rid = _safe_request_id(raw, api_key)
+        if rid:
+            return rid
+    return None
+
+
+def _usage_int(usage, *keys):
+    if not isinstance(usage, dict):
+        return None
+    for key in keys:
+        value = usage.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value >= 0:
+            return value
+        if isinstance(value, float) and value >= 0:
+            return int(value)
+    return None
+
+
+def _usage_tokens_from_data(data):
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return None, None, None
+    prompt = _usage_int(usage, "input_tokens", "prompt_tokens")
+    completion = _usage_int(usage, "output_tokens", "completion_tokens")
+    reasoning = _usage_int(usage, "reasoning_tokens")
+    if reasoning is None:
+        for details_key in ("output_tokens_details", "completion_tokens_details", "reasoning_tokens_details"):
+            details = usage.get(details_key)
+            reasoning = _usage_int(details, "reasoning_tokens") if isinstance(details, dict) else None
+            if reasoning is not None:
+                break
+    return prompt, completion, reasoning
+
+
+def _apply_headers_timing(progress, resp, api_key=""):
+    progress["headers_arrived"] = True
+    if progress.get("headers_ms") is None:
+        elapsed = getattr(resp, "elapsed", None)
+        if elapsed is not None:
+            try:
+                progress["headers_ms"] = int(round(elapsed.total_seconds() * 1000))
+            except Exception:
+                pass
+    if not progress.get("request_id"):
+        rid = _request_id_from_headers(resp, api_key)
+        if rid:
+            progress["request_id"] = rid
+
+
+def _headers_timing_hook(progress, api_key=""):
+    """requests response hook: runs after headers, before the body is consumed."""
+    def hook(resp, *args, **kwargs):
+        try:
+            _apply_headers_timing(progress, resp, api_key)
+        except Exception:
+            pass
+        return resp
+    return hook
+
+
+def _mark_response_bytes(progress, resp, data=None):
+    if data is not None:
+        progress["response_bytes_arrived"] = True
+        return
+    try:
+        content = getattr(resp, "content", None)
+        if content is not None:
+            progress["response_bytes_arrived"] = len(content) > 0
+            return
+    except Exception:
+        pass
+    try:
+        text = getattr(resp, "text", None)
+        if text is not None:
+            progress["response_bytes_arrived"] = len(text) > 0
+            return
+    except Exception:
+        pass
+
+
+def _apply_body_timing(progress, resp, data=None, api_key=""):
+    _mark_response_bytes(progress, resp, data)
+    prompt, completion, reasoning = _usage_tokens_from_data(data)
+    if prompt is not None:
+        progress["prompt_tokens"] = prompt
+    if completion is not None:
+        progress["completion_tokens"] = completion
+    if reasoning is not None:
+        progress["reasoning_tokens"] = reasoning
+    if not progress.get("request_id") and isinstance(data, dict):
+        rid = _safe_request_id(data.get("id"), api_key)
+        if rid:
+            progress["request_id"] = rid
+
+
+def _public_call_timing(timing):
+    """Safe subset only: no headers, no auth, no keys."""
+    src = timing or {}
+    out = {
+        "role": src.get("role") or "",
+        "model": src.get("model") or "",
+        "ms": int(src["ms"]) if src.get("ms") is not None else None,
+        "headers_ms": src.get("headers_ms") if isinstance(src.get("headers_ms"), int) else None,
+        "headers_arrived": bool(src.get("headers_arrived")),
+        "response_bytes_arrived": bool(src.get("response_bytes_arrived")),
+        "prompt_tokens": src.get("prompt_tokens"),
+        "completion_tokens": src.get("completion_tokens"),
+        "reasoning_tokens": src.get("reasoning_tokens"),
+        "request_id": src.get("request_id"),
+        "jpeg_bytes_sent": src.get("jpeg_bytes_sent"),
+        "image_b64_len": src.get("image_b64_len"),
+        "image_px": src.get("image_px") or "",
+        "http_tries": int(src.get("http_tries") or 0),
+    }
+    if src.get("error"):
+        out["error"] = src["error"]
+    if src.get("cached"):
+        out["cached"] = True
+    return out
+
+
+def recorded_call_timing():
+    bucket = _CALL_TIMING.get()
+    if not bucket:
+        return []
+    with bucket["lock"]:
+        return [dict(item) for item in bucket["calls"]]
+
+
+def _append_call_timing(timing):
+    bucket = _CALL_TIMING.get()
+    if not bucket:
+        return
+    item = _public_call_timing(timing)
+    with bucket["lock"]:
+        bucket["calls"].append(item)
+
+
+def _attempt_record(model, elapsed_ms, ok, error=None, timing=None):
     record = {"model": model, "ms": int(elapsed_ms), "ok": bool(ok)}
     if error:
         record["error"] = error
+    if timing:
+        record["timing"] = _public_call_timing(timing)
     return record
 
 
-def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low"):
+def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low", progress=None, role=""):
     """One HTTP attempt. A 429 is retried with backoff. It never becomes a 502."""
     started = time.perf_counter()
     payload = _vision_payload(jpeg_bytes, prompt, model, extra_images, extra_detail=extra_detail)
+    timing = progress if progress is not None else _new_call_timing(jpeg_bytes, model, role)
+    timing["model"] = model or ""
+    if role:
+        timing["role"] = role
     resp = None
+
+    def finish(result):
+        timing["ms"] = result.get("ms")
+        timing["model"] = result.get("model") or model or ""
+        if not result.get("ok"):
+            timing["error"] = result.get("error") or "failed"
+        else:
+            timing.pop("error", None)
+        result["timing"] = _public_call_timing(timing)
+        return result
+
     for attempt in range(1, 4):
+        timing["http_tries"] = attempt
+        timing["headers_arrived"] = False
+        timing["response_bytes_arrived"] = False
+        timing["headers_ms"] = None
+        timing["request_id"] = None
         _bump_stat("external_calls")
         try:
             resp = http.post(
@@ -3086,16 +3325,25 @@ def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_i
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json=payload,
                 timeout=max(1.0, timeout),
+                hooks={"response": [_headers_timing_hook(timing, api_key)]},
             )
         except requests.Timeout:
             elapsed = int(round((time.perf_counter() - started) * 1000))
             app.logger.warning("xAI timeout model=%s after %sms", model, elapsed)
-            return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "timeout", "status": 504}
+            return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "timeout", "status": 504})
         except requests.RequestException as exc:
             elapsed = int(round((time.perf_counter() - started) * 1000))
             app.logger.warning("xAI connection error model=%s: %s", model, exc)
-            return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "connection", "status": 502}
+            return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "connection", "status": 502})
+        try:
+            _apply_headers_timing(timing, resp, api_key)
+        except Exception:
+            pass
         if resp.status_code == 429 and attempt < 3:
+            try:
+                _apply_body_timing(timing, resp, api_key=api_key)
+            except Exception:
+                pass
             delay = _retry_after_seconds(resp, attempt) + random.uniform(0.0, 0.25)
             app.logger.warning("xAI 429 model=%s; retrying in %.2fs", model, delay)
             time.sleep(min(delay, 2.0))
@@ -3103,20 +3351,40 @@ def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_i
         break
     elapsed = int(round((time.perf_counter() - started) * 1000))
     if resp is not None and resp.status_code == 429:
+        try:
+            _apply_body_timing(timing, resp, api_key=api_key)
+        except Exception:
+            pass
         app.logger.error("xAI 429 model=%s after retries", model)
-        return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "rate_limited", "status": 200}
+        return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "rate_limited", "status": 200})
     if resp.status_code >= 500:
+        try:
+            _apply_body_timing(timing, resp, api_key=api_key)
+        except Exception:
+            pass
         app.logger.error("xAI HTTP %s model=%s: %s", resp.status_code, model, resp.text[:500])
-        return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": f"http_{resp.status_code}", "status": 502}
+        return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": f"http_{resp.status_code}", "status": 502})
     if not resp.ok:
+        try:
+            _apply_body_timing(timing, resp, api_key=api_key)
+        except Exception:
+            pass
         app.logger.error("xAI HTTP %s model=%s: %s", resp.status_code, model, resp.text[:500])
-        return {"ok": False, "retryable": False, "model": model, "ms": elapsed, "error": f"http_{resp.status_code}", "status": 502}
+        return finish({"ok": False, "retryable": False, "model": model, "ms": elapsed, "error": f"http_{resp.status_code}", "status": 502})
     try:
         data = resp.json()
     except ValueError:
+        try:
+            _apply_body_timing(timing, resp, api_key=api_key)
+        except Exception:
+            pass
         app.logger.warning("xAI invalid JSON model=%s", model)
-        return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "invalid_json", "status": 502}
-    return {"ok": True, "retryable": False, "model": model, "ms": elapsed, "data": data, "status": 200}
+        return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "invalid_json", "status": 502})
+    try:
+        _apply_body_timing(timing, resp, data, api_key)
+    except Exception:
+        pass
+    return finish({"ok": True, "retryable": False, "model": model, "ms": elapsed, "data": data, "status": 200})
 
 
 _MODEL_CACHE = {}
@@ -3182,7 +3450,7 @@ def _model_cache_put(key, result):
     _disk_cache_put("model", key, result, MODEL_CACHE_TTL)
 
 
-def _call_vision_model(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low", use_cache=True):
+def _call_vision_model(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low", use_cache=True, role=""):
     """One model attempt, stopped when the wall clock runs out even if the socket keeps trickling."""
     cache_key = _model_cache_key(jpeg_bytes, prompt, model, extra_images)
     if use_cache and model_cache_enabled():
@@ -3190,26 +3458,48 @@ def _call_vision_model(jpeg_bytes, prompt, model, timeout, api_key, extra_images
         if cached is not None:
             replay = dict(cached)
             replay["cached"] = True
+            timing = dict(replay.get("timing") or _new_call_timing(jpeg_bytes, model, role))
+            timing["cached"] = True
+            timing["model"] = model or timing.get("model") or ""
+            if role:
+                timing["role"] = role
+            replay["timing"] = _public_call_timing(timing)
+            _append_call_timing(replay["timing"])
             return replay
     started = time.perf_counter()
-    holder = {}
+    progress = _new_call_timing(jpeg_bytes, model, role)
+    holder = {"progress": progress}
 
     def run():
         holder["result"] = _call_vision_model_once(
-            jpeg_bytes, prompt, model, timeout, api_key, extra_images, extra_detail
+            jpeg_bytes, prompt, model, timeout, api_key, extra_images, extra_detail,
+            progress=progress, role=role,
         )
 
     worker = _start_thread(run, "finfindr-model")
     worker.join(max(0.2, timeout))
     if worker.is_alive():
         elapsed = int(round((time.perf_counter() - started) * 1000))
+        progress["ms"] = elapsed
+        progress["error"] = "timeout"
         app.logger.warning("xAI wall-clock timeout model=%s after %sms", model, elapsed)
-        return {"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "timeout", "status": 504}
+        result = {
+            "ok": False, "retryable": True, "model": model, "ms": elapsed,
+            "error": "timeout", "status": 504, "timing": _public_call_timing(progress),
+        }
+        _append_call_timing(result["timing"])
+        return result
     result = holder.get("result") or {
         "ok": False, "retryable": True, "model": model,
         "ms": int(round((time.perf_counter() - started) * 1000)),
         "error": "failed", "status": 502,
     }
+    if "timing" not in result:
+        progress["ms"] = result.get("ms")
+        if not result.get("ok"):
+            progress["error"] = result.get("error") or "failed"
+        result["timing"] = _public_call_timing(progress)
+    _append_call_timing(result["timing"])
     if use_cache and model_cache_enabled():
         _model_cache_put(cache_key, result)
     return result
@@ -3326,7 +3616,7 @@ def _run_paired_models(jpeg_bytes, prompt, models, api_key, request_started, use
     def launch(name):
         def run(name=name):
             holder[name] = _call_vision_model(
-                jpeg_bytes, prompt, name, timeout, api_key, use_cache=use_cache
+                jpeg_bytes, prompt, name, timeout, api_key, use_cache=use_cache, role="identify",
             )
             if name == fast_name and holder[name].get("ok") and on_fast:
                 try:
@@ -3348,6 +3638,7 @@ def _run_paired_models(jpeg_bytes, prompt, models, api_key, request_started, use
         }
         attempts.append(_attempt_record(
             name, result.get("ms") or 0, result.get("ok"), None if result.get("ok") else result.get("error"),
+            timing=result.get("timing"),
         ))
         text = _extract_text(result["data"]) if result.get("ok") and result.get("data") else ""
         candidates = parse_model_candidates(text) if text else []
@@ -4510,10 +4801,12 @@ def run_lookalike_pass(jpeg_bytes, candidates, certainty, locality, api_key, req
     prompt = lookalike_prompt(listed, locality)
     started = time.perf_counter()
     try:
-        reply = _call_vision_model(jpeg_bytes, prompt, meta["model"], timeout, api_key, use_cache=use_cache)
+        reply = _call_vision_model(jpeg_bytes, prompt, meta["model"], timeout, api_key, use_cache=use_cache, role="lookalike")
     except Exception as exc:  # never let the extra pass break an answer
         reply = {"ok": False, "error": f"exception:{type(exc).__name__}"}
     meta["ms"] = int(round((time.perf_counter() - started) * 1000))
+    if reply.get("timing"):
+        meta["timing"] = reply["timing"]
     if not reply.get("ok"):
         error = str(reply.get("error") or "failed")
         meta["outcome"] = "fallback"
@@ -4778,6 +5071,7 @@ def start_first_guess(jpeg_bytes, api_key, request_started, use_cache=True):
         try:
             holder["reply"] = _call_vision_model(
                 jpeg_bytes, prompt, first_guess_model(), timeout, api_key, use_cache=use_cache,
+                role="first_guess",
             )
         except Exception as exc:  # never let the extra pass break an answer
             holder["reply"] = {"ok": False, "error": f"exception:{type(exc).__name__}", "ms": 0}
@@ -4812,6 +5106,8 @@ def collect_first_guess(handle, decision):
     reply = handle["holder"].get("reply") or {}
     if reply.get("ms") is not None:
         decision["guess_ms"] = reply.get("ms") or decision["guess_ms"]
+    if reply.get("timing"):
+        decision["guess_timing"] = reply["timing"]
     if not reply.get("ok"):
         error = str(reply.get("error") or "failed")
         decision["outcome"] = "skip"
@@ -4833,22 +5129,24 @@ def collect_first_guess(handle, decision):
 def run_first_guess_compare(jpeg_bytes, guess, normal, api_key, request_started, use_cache=True):
     timeout = min(first_guess_timeout(), _time_left(request_started) - 2.0)
     if timeout < FIRST_GUESS_MIN_SECONDS:
-        return None, 0, "no_time"
+        return None, 0, "no_time", None
     prompt = first_guess_compare_prompt(guess, normal)
     started = time.perf_counter()
     try:
         reply = _call_vision_model(
             jpeg_bytes, prompt, first_guess_model(), timeout, api_key, use_cache=use_cache,
+            role="first_guess_compare",
         )
     except Exception as exc:
         reply = {"ok": False, "error": f"exception:{type(exc).__name__}"}
     ms = int(round((time.perf_counter() - started) * 1000))
     if reply.get("ms") is not None:
         ms = reply.get("ms") or ms
+    timing = reply.get("timing")
     if not reply.get("ok"):
         error = str(reply.get("error") or "failed")
-        return None, ms, "timeout" if error == "timeout" else "call_failed"
-    return parse_lookalike_reply(_extract_text(reply.get("data") or {})), ms, ""
+        return None, ms, "timeout" if error == "timeout" else "call_failed", timing
+    return parse_lookalike_reply(_extract_text(reply.get("data") or {})), ms, "", timing
 
 
 def apply_first_guess_to_result(
@@ -4895,7 +5193,7 @@ def apply_first_guess_to_result(
         decision["certainty_after"] = certainty
         return shown, candidates, certainty, None
 
-    parsed, compare_ms, compare_error = run_first_guess_compare(
+    parsed, compare_ms, compare_error, compare_timing = run_first_guess_compare(
         jpeg_bytes,
         {
             "scientific_name": guess_name,
@@ -4912,6 +5210,8 @@ def apply_first_guess_to_result(
         use_cache,
     )
     decision["compare_ms"] = compare_ms
+    if compare_timing:
+        decision["compare_timing"] = compare_timing
     if compare_error:
         decision["outcome"] = "skip"
         decision["reason"] = compare_error
@@ -6618,6 +6918,7 @@ def stamp_meta(meta, request_started):
     stamped.setdefault("verify_pass_via", "")
     if not nature_data_enabled():
         stamped["nature_data"] = "off"
+    stamped.setdefault("call_timing", recorded_call_timing())
     return stamped
 
 
@@ -7367,6 +7668,7 @@ def _identify_with_nature(
                 reference_urls,
                 extra_detail="high",
                 use_cache=use_cache,
+                role="verify",
             )
             verify_ms = int(round((time.perf_counter() - verify_started) * 1000))
             _record_verification(bool(verify_result.get("ok")))
@@ -7417,12 +7719,14 @@ def _identify_with_nature(
             follow_timeout,
             xai_key,
             use_cache=use_cache,
+            role="offlist_followup",
         )
         attempts.append(_attempt_record(
             "grok-4" if "grok-4" in (result.get("models_run") or []) else answered,
             follow.get("ms") or 0,
             follow.get("ok"),
             None if follow.get("ok") else follow.get("error"),
+            timing=follow.get("timing"),
         ))
         if follow.get("ok"):
             proposed = [
@@ -7481,6 +7785,7 @@ def _identify_with_nature(
         if la_meta.get("ms"):
             attempts.append(_attempt_record(
                 la_meta["model"], la_meta["ms"], not la_meta.get("error"), la_meta.get("error") or None,
+                timing=la_meta.get("timing"),
             ))
         if la_meta["outcome"] in ("switch", "uncertain"):
             la_cap = la_certainty
@@ -7588,6 +7893,7 @@ def _identify_with_nature(
                 fg_decision["guess_ms"],
                 fg_decision.get("reason") not in ("timeout", "call_failed"),
                 None if fg_decision.get("reason") not in ("timeout", "call_failed") else fg_decision.get("reason"),
+                timing=fg_decision.get("guess_timing"),
             ))
         if fg_decision.get("compare_ms"):
             attempts.append(_attempt_record(
@@ -7595,6 +7901,7 @@ def _identify_with_nature(
                 fg_decision["compare_ms"],
                 fg_decision.get("reason") not in ("timeout", "call_failed", "no_time"),
                 None if fg_decision.get("outcome") != "skip" else fg_decision.get("reason"),
+                timing=fg_decision.get("compare_timing"),
             ))
         if fg_cap is not None and certainty == "confident":
             strong_id = False
