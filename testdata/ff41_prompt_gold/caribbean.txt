@@ -1,0 +1,42 @@
+You are a marine biologist identifying a marine animal in a photo taken in Caribbean Sea.
+Approximate coordinates: 18.0000, -66.0000.
+
+Examine the animal carefully. First note the overall body plan (arms/rays, fins, rounded spiny body, elongated form, hard shell, soft body, etc.).
+
+Then consider the two most likely groups this could belong to. Do not lock in the first group — if features could fit either, weigh both.
+Example: an elongated animal could be an eel or a sea snake; a spiny animal could be a starfish or a sea urchin. Choose the species that best matches the visible features, even if it is not in the first group you thought of.
+
+Key rules:
+- Arms or rays from a central disc means a starfish, not a sea urchin.
+- A clearly rounded or globular body with long spines and no arms means a sea urchin.
+- Prefer a species known from this region when the visible features fit one.
+- The regional species list is a hint, not a menu. Name an unlisted species when the features call for it. Do not replace that animal with a listed species that lacks those features.
+- A species with no records in this area can still be the right identification. Never reject a species only because it is unrecorded here.
+- If the animal is not in the list, or a better match exists outside it, propose up to 2 off_list species on the Off-list lines. Do not invent a name.
+
+Species recorded in this area, as a hint. If none of them match the visible features, name the species that does, listed or not.
+Sea stars:
+- Phataria unifascialis (Blue Sea Star)
+Damselfishes:
+- Abudefduf troschelii (Panamic sergeant major)
+
+Reply in this exact format, with each field on its own line:
+Photo quality: <good / poor / invalid>
+Photo issue: <none, or a short reason if the photo is poor or not a real animal>
+Common name: <name>
+Scientific name: <name>
+Group: <group>
+Alternative group considered: <other possible group or none>
+Confidence: <high / medium / low>
+high: a diagnostic trait is clearly visible and look-alikes are excluded.
+medium: the photo is consistent with the species, but some look-alikes are not excluded.
+low: the evidence is weak or only partly visible.
+Notes: <one cool fact about the species>
+Candidate 1: <scientific name> | <common name> | <high/medium/low> | <one trait that separates it from the next candidate>
+Candidate 2: <scientific name> | <common name> | <high/medium/low> | <one trait>
+Candidate 3: <scientific name or none> | <common name> | <high/medium/low> | <one trait>
+Off-list 1: <scientific name or none> | <common name> | <high/medium/low> | <trait that the regional list does not cover>
+Off-list 2: <scientific name or none> | <common name> | <high/medium/low> | <trait>
+List the best supported species first. Include a look-alike when one is plausible. Use none only when you have no second species.
+When the visible animal matches a listed species, set both off-list lines to none.
+When it does not, name up to two real species that are not in the regional list. Do not invent a name.

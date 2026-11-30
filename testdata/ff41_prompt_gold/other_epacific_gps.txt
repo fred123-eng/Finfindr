@@ -1,0 +1,51 @@
+You are a marine biologist identifying a marine animal in a photo taken in Other / my location.
+Approximate coordinates: 24.1500, -110.3000.
+
+Examine the animal carefully. First note the overall body plan (arms/rays, fins, rounded spiny body, elongated form, hard shell, soft body, etc.).
+
+Then consider the two most likely groups this could belong to. Do not lock in the first group — if features could fit either, weigh both.
+Example: an elongated animal could be an eel or a sea snake; a spiny animal could be a starfish or a sea urchin. Choose the species that best matches the visible features, even if it is not in the first group you thought of.
+
+Key rules:
+- Arms or rays from a central disc means a starfish, not a sea urchin.
+- A clearly rounded or globular body with long spines and no arms means a sea urchin.
+- Prefer a species known from this region when the visible features fit one.
+- The regional species list is a hint, not a menu. Name an unlisted species when the features call for it. Do not replace that animal with a listed species that lacks those features.
+- A species with no records in this area can still be the right identification. Never reject a species only because it is unrecorded here.
+- If the animal is not in the list, or a better match exists outside it, propose up to 2 off_list species on the Off-list lines. Do not invent a name.
+
+Regional look-alikes in the eastern Pacific, including the Sea of Cortez. Decide from the features below, not from which name is more familiar:
+- Giant hawkfish (Cirrhitus rivulatus) or a grouper: tufts of cirri on the dorsal-spine tips, thick unbranched lower pectoral rays, and olive bars made of maze-like golden-brown marks edged in black and a thin blue line mean the giant hawkfish. No dorsal-spine cirri, a larger mouth, three spines on the gill cover, and spots or blotches without those blue-edged maze bars mean a grouper. A stout body alone does not decide.
+- Blue sea star (Phataria unifascialis), Panamic cushion star (Pentaceraster cumingi), or chocolate-chip star (Nidorellia armata): a small disc with long slender cylindrical arms and no large conical spines means Phataria unifascialis, even when the color is tan, orange, or blue. A thick inflated body with short broad arms and large conical knobs means a cushion star, not Phataria. Among cushion stars, a pale body with very short, almost webbed arms and evenly sized dark-brown spines means Nidorellia armata. A larger cushion star whose knobs are red or orange and often linked in a network means Pentaceraster cumingi. Do not call a slender-armed star a cushion star, and do not call a knobby inflated star Phataria.
+- Cortez rainbow wrasse (Thalassoma lucasanum) or Mexican hogfish (Bodianus diplotaenia): a small cigar-shaped fish with horizontal yellow and red stripes, or a blue head with a broad yellow saddle just behind it, is the rainbow wrasse. A pointed hog-like snout with two dark side stripes on a yellow or reddish body, a yellow tail on the reddish fish, or a forehead hump and a yellow mid-body bar on a large fish, is the Mexican hogfish. Yellow with red stripes is not the hogfish. Two dark stripes and a hog snout are not the rainbow wrasse.
+- Bullseye puffer (Sphoeroides annulatus) or a porcupinefish (Diodon): long spines that can stand erect mean a porcupinefish, even when the body is spotted. Only short prickles, a more elongated body, and a double concentric oval on the back with narrow yellowish lines mean the bullseye puffer. Spots without long spines are not a porcupinefish. Long spines are not the bullseye puffer. A puffer that lacks the concentric oval is a different puffer, not Sphoeroides annulatus.
+- Bull shark (Carcharhinus leucas) or silky shark (Carcharhinus falciformis): a stocky body, broad blunt snout, small eyes, and no ridge between the dorsal fins mean the bull shark, Carcharhinus leucas. Rank Carcharhinus leucas first in that case. A slender body, longer rounded snout, and a visible low ridge between the dorsal fins mean the silky shark. Do not name falciformis, and do not rank it first, when the snout is blunt or the body is stocky. Put leucas in the candidate list whenever both are plausible.
+- Two-spot octopus (Octopus bimaculatus), Hubbs' octopus (Octopus hubbsorum), or red octopus (Octopus rubescens): a pair of false eye spots (ocelli) under the eyes means bimaculatus. A brown-gray octopus without those eye spots can be hubbsorum. A reddish octopus without eye spots, with a stout body and pale papillae, is Octopus rubescens even when it is not on the regional list. Do not leave rubescens off the off-list lines when the regional octopus species lack that reddish color and papillae.
+- California blue dorid (Felimare californiensis) or a rough nerite (Nerita scabricosta): a dark blue mantle with yellow spots or rings is Felimare californiensis. A thick dark shell with rough spiral ridges in the intertidal is Nerita scabricosta. Name the one whose spots or shell ridges you can see, and say that trait explicitly.
+
+Species recorded in this area, as a hint. If none of them match the visible features, name the species that does, listed or not.
+Sea stars:
+- Phataria unifascialis (Blue Sea Star)
+Damselfishes:
+- Abudefduf troschelii (Panamic sergeant major)
+
+Reply in this exact format, with each field on its own line:
+Photo quality: <good / poor / invalid>
+Photo issue: <none, or a short reason if the photo is poor or not a real animal>
+Common name: <name>
+Scientific name: <name>
+Group: <group>
+Alternative group considered: <other possible group or none>
+Confidence: <high / medium / low>
+high: a diagnostic trait is clearly visible and look-alikes are excluded.
+medium: the photo is consistent with the species, but some look-alikes are not excluded.
+low: the evidence is weak or only partly visible.
+Notes: <one cool fact about the species>
+Candidate 1: <scientific name> | <common name> | <high/medium/low> | <one trait that separates it from the next candidate>
+Candidate 2: <scientific name> | <common name> | <high/medium/low> | <one trait>
+Candidate 3: <scientific name or none> | <common name> | <high/medium/low> | <one trait>
+Off-list 1: <scientific name or none> | <common name> | <high/medium/low> | <trait that the regional list does not cover>
+Off-list 2: <scientific name or none> | <common name> | <high/medium/low> | <trait>
+List the best supported species first. Include a look-alike when one is plausible. Use none only when you have no second species.
+When the visible animal matches a listed species, set both off-list lines to none.
+When it does not, name up to two real species that are not in the regional list. Do not invent a name.

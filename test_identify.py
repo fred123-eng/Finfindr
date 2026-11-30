@@ -156,6 +156,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("FINFINDR_FIRST_GUESS_TIMEOUT", None)
         os.environ.pop("FINFINDR_FIRST_GUESS_MODEL", None)
         os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
         os.environ["FINFINDR_INAT_MIN_INTERVAL"] = "0"
         os.environ["FINFINDR_MODEL_CACHE"] = "0"
         self.cache_dir = tempfile.mkdtemp(prefix="finfindr-cache-")
@@ -5460,7 +5461,7 @@ class UnsurePromoteTests(unittest.TestCase):
 
 FF34_ENV = (
     "FINFINDR_UNSURE_PROMOTE", "FINFINDR_NOT_IN_REGION", "FINFINDR_LOOKALIKE_PASS", "FINFINDR_FIRST_GUESS",
-    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE",
+    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE", "FINFINDR_TRAIT_HINTS",
 )
 FF34_TOKEN = "ff34-test-token-8c1f6a0d"
 FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
@@ -5606,7 +5607,7 @@ class Ff34Tests(unittest.TestCase):
                 self.assertNotIn(value, dumped)
             flags = body["meta"]["flags"]
             self.assertEqual(set(flags), {
-                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "VERIFY",
+                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "VERIFY",
                 "DISCOVERY", "VERIFY_ACCEPT_LIKELY", "MODEL_CACHE", "EVAL_OVERRIDE", "INSTRUMENT", "SCOPE", "RANGE_KM",
                 "RANGE_MAX", "LOOKALIKE_MODEL", "FIRST_GUESS_MODEL", "XAI_SEED", "XAI_TEMPERATURE", "XAI_MODELS",
             })
@@ -5920,7 +5921,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -6035,3 +6036,273 @@ class Ff34Tests(unittest.TestCase):
             response = self._post(headers=headers)
             self.assertNotIn(FF34_TOKEN, response.get_data(as_text=True))
             self.assertNotIn("bad-token", response.get_data(as_text=True))
+
+class TraitHintsTests(unittest.TestCase):
+    """FF-41: flag-off prompts stay byte-identical to the v2 head (tree e4200d5a); flag-on adds hints only on the first Cortez identify prompt."""
+
+    GOLD_DIR = Path(__file__).resolve().parent / "testdata" / "ff41_prompt_gold"
+    SAMPLE_SPECIES = [
+        {"scientific": "Phataria unifascialis", "common": "Blue Sea Star", "group": "Sea stars"},
+        {"scientific": "Abudefduf troschelii", "common": "Panamic sergeant major", "group": "Damselfishes"},
+    ]
+    CASES = (
+        ("cortez_gps", "Sea of Cortez / La Paz", True, 24.15, -110.30),
+        ("cortez_no_gps", "Sea of Cortez / La Paz", True, None, None),
+        ("other_epacific_gps", "Other / my location", True, 24.15, -110.30),
+        ("caribbean", "Caribbean Sea", False, 18.0, -66.0),
+        ("other_no_lookalikes", "Other / my location", False, 40.7, -74.0),
+    )
+    UNIQUE_PHRASES = (
+        "Pharia pyramidata",
+        "Asteropsis carinifera",
+        "Neoniphon suborbitalis",
+        "Abudefduf declivifrons",
+        "Acanthochitona exquisita",
+        "Elysia diomedea",
+        "Nerita funiculata",
+        "Pseudobalistes naufragium",
+        "Eucidaris thouarsii",
+        "lateral ruffled parapodia",
+        "pencil-like primary spines",
+        "comb-like ridges next to the aperture",
+        "long stout spine at the preopercle",
+        "steepest from the front of the eye",
+        "naked at the front",
+    )
+    UNCHANGED_BULLET_PHRASES = (
+        "Cirrhitus rivulatus",
+        "Thalassoma lucasanum",
+        "Sphoeroides annulatus",
+        "Carcharhinus leucas",
+        "Octopus bimaculatus",
+        "a dark blue mantle with yellow spots or rings is Felimare californiensis",
+    )
+
+    def setUp(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+
+    def tearDown(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        # Clear any leftover per-request override from a failed test.
+        token = getattr(self, "_override_token", None)
+        if token is not None:
+            finfindr_server._EVAL_OVERRIDES.reset(token)
+            self._override_token = None
+
+    def _gold(self, name):
+        return (self.GOLD_DIR / f"{name}.txt").read_text(encoding="utf-8")
+
+    def _prompt(self, locality, lookalikes, lat, lng):
+        return finfindr_server.assemble_prompt(locality, self.SAMPLE_SPECIES, lookalikes, lat, lng)
+
+    def _expected_on(self, off_text):
+        old_block = "\n".join(finfindr_server.CORTEZ_LOOKALIKE_LINES)
+        new_block = "\n".join(finfindr_server.cortez_identify_lookalike_lines())
+        self.assertIn(old_block, off_text)
+        return off_text.replace(old_block, new_block, 1)
+
+    def test_flag_is_off_by_default_and_listed_in_the_snapshot(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        self.assertFalse(finfindr_server.trait_hints_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS"], False)
+        self.assertIn("TRAIT_HINTS", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("TRAIT_HINTS=1")
+        self.assertFalse(error)
+        self.assertEqual(flags, {"FINFINDR_TRAIT_HINTS": True})
+        os.environ["FINFINDR_TRAIT_HINTS"] = "1"
+        try:
+            self.assertTrue(finfindr_server.trait_hints_enabled())
+            self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS"], True)
+        finally:
+            os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ["FINFINDR_TRAIT_HINTS"] = "0"
+        try:
+            self.assertFalse(finfindr_server.trait_hints_enabled())
+        finally:
+            os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+
+    def test_flag_off_prompts_are_byte_identical_to_v2_head(self):
+        """Flag unset or 0: assemble_prompt matches gold captured from the v2 head (tree e4200d5a) before this patch."""
+        for env in (None, "0"):
+            if env is None:
+                os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+            else:
+                os.environ["FINFINDR_TRAIT_HINTS"] = env
+            try:
+                self.assertFalse(finfindr_server.trait_hints_enabled())
+                for name, locality, lookalikes, lat, lng in self.CASES:
+                    got = self._prompt(locality, lookalikes, lat, lng)
+                    gold = self._gold(name)
+                    self.assertEqual(got, gold, f"{name} env={env}")
+                    for phrase in self.UNIQUE_PHRASES:
+                        self.assertNotIn(phrase, got, f"{name} env={env} leaked {phrase}")
+            finally:
+                os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+
+    def test_flag_on_adds_hints_only_when_cortez_lookalikes_apply(self):
+        os.environ["FINFINDR_TRAIT_HINTS"] = "1"
+        try:
+            self.assertTrue(finfindr_server.trait_hints_enabled())
+            for name, locality, lookalikes, lat, lng in self.CASES:
+                got = self._prompt(locality, lookalikes, lat, lng)
+                gold = self._gold(name)
+                if lookalikes:
+                    self.assertEqual(got, self._expected_on(gold), name)
+                    for phrase in self.UNIQUE_PHRASES:
+                        self.assertIn(phrase, got, f"{name} missing {phrase}")
+                    for phrase in self.UNCHANGED_BULLET_PHRASES:
+                        self.assertIn(phrase, got, f"{name} lost unchanged bullet {phrase}")
+                    # The only change is the look-alike block (star line replaced, extras appended).
+                    self.assertTrue(got.startswith(gold[: gold.find("Regional look-alikes")]))
+                    # Nothing after the look-alike block changes.
+                    after_marker = "\n\nSpecies recorded in this area, as a hint."
+                    self.assertIn(after_marker, gold)
+                    self.assertIn(after_marker, got)
+                    self.assertEqual(got[got.find(after_marker):], gold[gold.find(after_marker):], name)
+                else:
+                    self.assertEqual(got, gold, name)
+                    for phrase in self.UNIQUE_PHRASES:
+                        self.assertNotIn(phrase, got, f"{name} leaked {phrase}")
+        finally:
+            os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+
+    def test_eval_override_turns_hints_on_for_one_request_and_snapshot_stays_env(self):
+        """X-FinFindr-Eval-Flags TRAIT_HINTS=1: per-request on; meta.flags is the env snapshot and stays false."""
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        self.assertFalse(finfindr_server.trait_hints_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS"], False)
+        # Per-request override, the same path parse_eval_flags / _EVAL_OVERRIDES uses for the header.
+        self._override_token = finfindr_server._EVAL_OVERRIDES.set(
+            {"flags": {"FINFINDR_TRAIT_HINTS": True}, "job_id": "ff41-test"}
+        )
+        try:
+            self.assertTrue(finfindr_server.trait_hints_enabled())
+            meta = finfindr_server._eval_override_meta()
+            self.assertEqual(meta["used"], True)
+            self.assertIs(meta["flags"]["TRAIT_HINTS"], True)
+            # flags_snapshot must ignore the per-request override.
+            self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS"], False)
+            cortez = self._prompt("Sea of Cortez / La Paz", True, 24.15, -110.30)
+            self.assertIn("Pharia pyramidata", cortez)
+            caribbean = self._prompt("Caribbean Sea", False, 18.0, -66.0)
+            self.assertNotIn("Pharia pyramidata", caribbean)
+        finally:
+            finfindr_server._EVAL_OVERRIDES.reset(self._override_token)
+            self._override_token = None
+        self.assertFalse(finfindr_server.trait_hints_enabled())
+        off = self._prompt("Sea of Cortez / La Paz", True, 24.15, -110.30)
+        self.assertEqual(off, self._gold("cortez_gps"))
+
+
+class TraitHintsRequestTests(unittest.TestCase):
+    """HTTP path: TRAIT_HINTS=1 via X-FinFindr-Eval-Flags is recorded on meta.eval_override and changes only the first Cortez identify prompt.
+
+    Helpers are reused from Ff34Tests without collecting that class's test_* methods.
+    """
+
+    # Scientific names can already appear in the mocked regional species list,
+    # so HTTP tests assert morphology wording that exists only in the hint lines.
+    HINT_ONLY_PHRASES = (
+        "Five flexible triangular arms",
+        "ridge of low conical spines along the mid-line",
+        "lateral ruffled parapodia",
+        "pencil-like primary spines",
+        "comb-like ridges next to the aperture",
+        "long stout spine at the preopercle",
+        "steepest from the front of the eye",
+        "naked at the front",
+        "clusters of spines on the girdle",
+    )
+    fake_get = IdentifyTests.fake_get
+    _freshwater_handler = IdentifyTests._freshwater_handler
+    _micropterus_and_snook_handler = IdentifyTests._micropterus_and_snook_handler
+    _combo_wildlife_handler = IdentifyTests._combo_wildlife_handler
+    _taxon_photos = IdentifyTests._taxon_photos
+    _ff30_snook_model_text = IdentifyTests._ff30_snook_model_text
+    _ff30_guess_text = IdentifyTests._ff30_guess_text
+    _ff30_compare_text = IdentifyTests._ff30_compare_text
+    la_reply = staticmethod(IdentifyTests.la_reply)
+    LA_FIRST_PASS = IdentifyTests.LA_FIRST_PASS
+    MORAY_COLD1_TEXT = UnsurePromoteTests.MORAY_COLD1_TEXT
+    GULL_TEXT = UnsurePromoteTests.GULL_TEXT
+    GULL_OFFLIST = UnsurePromoteTests.GULL_OFFLIST
+    BUTTERFLY_TEXT = UnsurePromoteTests.BUTTERFLY_410627272_TEXT
+    GOLDFISH_TEXT = Ff34Tests.GOLDFISH_TEXT
+    FEATURES = Ff34Tests.FEATURES
+    _species = UnsurePromoteTests._species
+    _taxa = UnsurePromoteTests._taxa
+
+    def setUp(self):
+        Ff34Tests.setUp(self)
+
+    def tearDown(self):
+        Ff34Tests.tearDown(self)
+
+    def fake_post(self, url, json=None, **kwargs):
+        try:
+            content = (json or {})["input"][0]["content"]
+            text = next(part.get("text", "") for part in content if part.get("type") == "input_text")
+            self.captured.setdefault("model_prompts", []).append(text)
+        except (KeyError, IndexError, StopIteration, TypeError):
+            pass
+        return IdentifyTests.fake_post(self, url, json=json, **kwargs)
+
+    def _post(self, headers=None, handler=None, **extra):
+        return Ff34Tests._post(self, headers=headers, handler=handler, **extra)
+
+    def _json(self, **kwargs):
+        return Ff34Tests._json(self, **kwargs)
+
+    def _eval_headers(self, flags="", token=FF34_TOKEN):
+        return Ff34Tests._eval_headers(self, flags, token)
+
+    def _enable_override(self):
+        return Ff34Tests._enable_override(self)
+
+    def _first_prompt(self):
+        for text in self.captured.get("model_prompts") or []:
+            if text.startswith("You are a marine biologist"):
+                return text
+        self.fail("no first identify prompt was captured")
+
+    def test_eval_header_sets_trait_hints_on_cortez_prompt_and_records_override(self):
+        self._enable_override()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(headers=self._eval_headers("TRAIT_HINTS=1"))
+        self.assertEqual(body["meta"]["eval_override"]["used"], True)
+        self.assertIs(body["meta"]["eval_override"]["flags"]["TRAIT_HINTS"], True)
+        self.assertIs(body["meta"]["flags"]["TRAIT_HINTS"], False)
+        prompt = self._first_prompt()
+        for phrase in self.HINT_ONLY_PHRASES:
+            self.assertIn(phrase, prompt)
+        # Follow-up / later model calls, if any, are not the first identify prompt; unique phrases belong on that first prompt only.
+        self.assertTrue(prompt.startswith("You are a marine biologist"))
+        self.assertIn("Regional look-alikes in the eastern Pacific", prompt)
+
+    def test_eval_header_zero_leaves_cortez_prompt_without_hints(self):
+        self._enable_override()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(headers=self._eval_headers("TRAIT_HINTS=0"))
+        self.assertIs(body["meta"]["eval_override"]["flags"]["TRAIT_HINTS"], False)
+        self.assertIs(body["meta"]["flags"]["TRAIT_HINTS"], False)
+        prompt = self._first_prompt()
+        for phrase in self.HINT_ONLY_PHRASES:
+            self.assertNotIn(phrase, prompt)
+        self.assertIn("Regional look-alikes in the eastern Pacific", prompt)
+
+    def test_caribbean_request_does_not_get_hints_when_flag_is_on(self):
+        os.environ["FINFINDR_TRAIT_HINTS"] = "1"
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(region="caribbean", lat="18.0", lng="-66.0")
+        self.assertIs(body["meta"]["flags"]["TRAIT_HINTS"], True)
+        self.assertNotIn("eval_override", body["meta"])
+        prompt = self._first_prompt()
+        self.assertIn("Caribbean Sea", prompt)
+        self.assertNotIn("Regional look-alikes in the eastern Pacific", prompt)
+        for phrase in self.HINT_ONLY_PHRASES:
+            self.assertNotIn(phrase, prompt)

@@ -1660,6 +1660,37 @@ CORTEZ_LOOKALIKE_LINES = (
     "- Two-spot octopus (Octopus bimaculatus), Hubbs' octopus (Octopus hubbsorum), or red octopus (Octopus rubescens): a pair of false eye spots (ocelli) under the eyes means bimaculatus. A brown-gray octopus without those eye spots can be hubbsorum. A reddish octopus without eye spots, with a stout body and pale papillae, is Octopus rubescens even when it is not on the regional list. Do not leave rubescens off the off-list lines when the regional octopus species lack that reddish color and papillae.",
     "- California blue dorid (Felimare californiensis) or a rough nerite (Nerita scabricosta): a dark blue mantle with yellow spots or rings is Felimare californiensis. A thick dark shell with rough spiral ridges in the intertidal is Nerita scabricosta. Name the one whose spots or shell ridges you can see, and say that trait explicitly.",
 )
+# FF-41: optional morphology trait hints for the first Cortez identify prompt only.
+# Default OFF. When the flag is off, cortez_identify_lookalike_lines() returns
+# CORTEZ_LOOKALIKE_LINES unchanged, so the prompt is byte-identical to the v2 head
+# (tree e4200d5a, parent of this patch).
+
+CORTEZ_TRAIT_HINT_STAR_LINE = "- Blue sea star (Phataria unifascialis), pyramid sea star (Pharia pyramidata), keeled sea star (Asteropsis carinifera), Panamic cushion star (Pentaceraster cumingi), or chocolate-chip star (Nidorellia armata): a small disc with long slender cylindrical arms and no large conical spines means Phataria unifascialis, even when the color is tan, orange, or blue. A thick inflated body with short broad arms and large conical knobs means a cushion star, not Phataria. Among cushion stars, a pale body with very short, almost webbed arms and evenly sized dark-brown spines means Nidorellia armata. A larger cushion star whose knobs are red or orange and often linked in a network means Pentaceraster cumingi. Five flexible triangular arms, a small disc, conspicuous ossicles along the arm margins, no mid-arm spine ridge, and no large conical knobs means Pharia pyramidata, not Phataria and not a cushion star. A relatively broad disc with short tapering arms and a ridge of low conical spines along the mid-line of each arm means Asteropsis carinifera, not Phataria, not Pharia, and not a cushion star. Do not call a slender-armed star a cushion star, and do not call a knobby inflated star Phataria. Do not call a star with a mid-arm spine ridge Phataria or Pharia."
+
+CORTEZ_TRAIT_HINT_EXTRA_LINES = (
+    "- Squirrelfish (Neoniphon suborbitalis) or soldierfish (Myripristis leiognathus): a pointed snout and a long stout spine at the preopercle corner means Neoniphon suborbitalis. A blunt snout, a convex forehead, and a concave preopercle edge with no spine at the corner means Myripristis leiognathus. Do not decide this pair from body colour.",
+    "- Mexican night sergeant (Abudefduf declivifrons) or Panamic sergeant major (Abudefduf troschelii): a convex, very steep forehead, steepest from the front of the eye to the upper jaw, means Abudefduf declivifrons. A forehead that is not convex and very steep in that way means Abudefduf troschelii. Do not decide this pair from bar count or body colour.",
+    "- Exquisite spiny chiton (Acanthochitona exquisita) or virgulate chiton (Chiton virgulatus): tufts or clusters of spines on the girdle at the valve sutures means Acanthochitona exquisita. A girdle of overlapping (imbricating) scales and no sutural tufts means Chiton virgulatus.",
+    "- Mexican leaflike slug (Elysia diomedea) or a chromodorid dorid such as Felimare californiensis: lateral ruffled parapodia along the sides and no circlet of branched gills on the back means Elysia diomedea. A posterior cluster or circlet of branched gills on the back, with rhinophores, means a dorid such as Felimare californiensis, not an Elysia. Do not decide this pair from body colour.",
+    "- Rough nerite (Nerita scabricosta) or columbella nerite (Nerita funiculata): teeth or comb-like ridges next to the aperture (absent only in the smallest shells) means Nerita scabricosta. Rounded pimple-like protrusions next to the aperture, visible even on small individuals, means Nerita funiculata. Do not decide this pair from shell colour or pattern.",
+    "- Stone triggerfish (Pseudobalistes naufragium) or finescale triggerfish (Balistes polylepis): cheeks naked at the front, with smaller scales in separate rows on the rear cheek, means Pseudobalistes naufragium. A snout completely covered in scales, with no naked front-cheek patch, means Balistes polylepis.",
+    "- Slate-pencil urchin (Eucidaris thouarsii) or Gulf sun star (Heliaster kubiniji): a rounded test with thick blunt pencil-like primary spines and no arms means Eucidaris thouarsii. Many stout tapering arms around a central disc (adults often 20 to 25) means Heliaster kubiniji, not an urchin.",
+)
+
+
+def cortez_identify_lookalike_lines():
+    """Look-alike lines for the first identify prompt. Flag off = today's lines, unchanged."""
+    if not trait_hints_enabled():
+        return CORTEZ_LOOKALIKE_LINES
+    return (
+        CORTEZ_LOOKALIKE_LINES[0],
+        CORTEZ_LOOKALIKE_LINES[1],
+        CORTEZ_TRAIT_HINT_STAR_LINE,
+        *CORTEZ_LOOKALIKE_LINES[3:],
+        *CORTEZ_TRAIT_HINT_EXTRA_LINES,
+    )
+
+
 EASTERN_PACIFIC_BBOX = (-6.0, -118.0, 33.0, -77.0)
 
 
@@ -2004,7 +2035,7 @@ def assemble_prompt(locality, species, lookalikes, lat, lng):
     ])
     if lookalikes:
         lines.append("")
-        lines.extend(CORTEZ_LOOKALIKE_LINES)
+        lines.extend(cortez_identify_lookalike_lines())
     if species:
         lines.append("")
         lines.append(
@@ -5930,6 +5961,23 @@ def skip_offlist_followup_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+TRAIT_HINTS_FLAG = "FINFINDR_TRAIT_HINTS"
+
+
+def trait_hints_enabled():
+    """FINFINDR_TRAIT_HINTS=1 adds morphology hints to the first Cortez identify prompt. Default OFF.
+
+    When off, that prompt is byte-identical to the v2 head (tree e4200d5a). An authorised
+    eval request may set TRAIT_HINTS=1 for one request through the eval flag header
+    (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(TRAIT_HINTS_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(TRAIT_HINTS_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
 def _should_run_offlist_followup(candidates, verification, verify_skipped, request_started):
     """True when the extra off-list follow-up call should be made.
 
@@ -6170,7 +6218,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6297,6 +6345,7 @@ def flags_snapshot():
             "XAI_TEMPERATURE": XAI_TEMPERATURE,
             "XAI_MODELS": _safe_value(",".join(configured_models())),
             "TIMEOUT_UNSURE": timeout_unsure_enabled(),
+            "TRAIT_HINTS": trait_hints_enabled(),
         }
     finally:
         _EVAL_OVERRIDES.reset(token)
