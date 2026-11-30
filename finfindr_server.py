@@ -5858,6 +5858,36 @@ def land_not_marine_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+SKIP_OFFLIST_FOLLOWUP_FLAG = "FINFINDR_SKIP_OFFLIST_FOLLOWUP"
+
+
+def skip_offlist_followup_enabled():
+    """FINFINDR_SKIP_OFFLIST_FOLLOWUP=1 skips the extra off-list follow-up call. Default OFF.
+
+    When unset or off, the follow-up runs exactly as on b17365c. When on, the
+    first-pass Off-list lines and the rest of off-list handling stay as they
+    are; only the extra follow-up model call is skipped. An authorised eval
+    request may set it for one request through the eval flag header
+    (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(SKIP_OFFLIST_FOLLOWUP_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(SKIP_OFFLIST_FOLLOWUP_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def _should_run_offlist_followup(candidates, verification, verify_skipped, request_started):
+    """True when the extra off-list follow-up call should be made.
+
+    With FINFINDR_SKIP_OFFLIST_FOLLOWUP unset or off, this is the b17365c
+    predicate: _needs_offlist_followup(...) and at least 12 s left.
+    """
+    if skip_offlist_followup_enabled():
+        return False
+    return _needs_offlist_followup(candidates, verification, verify_skipped) and _time_left(request_started) >= 12
+
+
 def _scientific_genus(scientific):
     cleaned = _NAME_NOISE.sub(" ", (scientific or "").lower())
     parts = re.findall(r"[a-z]+", cleaned)
@@ -6087,7 +6117,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6198,6 +6228,7 @@ def flags_snapshot():
             "LOOKALIKE_PASS": lookalike_enabled(),
             "FIRST_GUESS": first_guess_enabled(),
             "LAND_NOT_MARINE": land_not_marine_enabled(),
+            "SKIP_OFFLIST_FOLLOWUP": skip_offlist_followup_enabled(),
             "VERIFY": verification_enabled(False, None),
             "DISCOVERY": discovery_enabled(False, None),
             "VERIFY_ACCEPT_LIKELY": verify_accepts_likely(),
@@ -7164,7 +7195,7 @@ def _identify_with_nature(
                 verify_skipped = _verify_skip_reason(verify_result)
     for candidate in candidates:
         candidate.pop("_reference_urls", None)
-    if _needs_offlist_followup(candidates, verification, verify_skipped) and _time_left(request_started) >= 12:
+    if _should_run_offlist_followup(candidates, verification, verify_skipped, request_started):
         follow_timeout = min(16.0, max(5.0, _time_left(request_started) - 4.0))
         follow = _call_vision_model(
             jpeg_bytes,

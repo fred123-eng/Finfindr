@@ -154,6 +154,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("FINFINDR_FIRST_GUESS", None)
         os.environ.pop("FINFINDR_FIRST_GUESS_TIMEOUT", None)
         os.environ.pop("FINFINDR_FIRST_GUESS_MODEL", None)
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
         os.environ["FINFINDR_INAT_MIN_INTERVAL"] = "0"
         os.environ["FINFINDR_MODEL_CACHE"] = "0"
         self.cache_dir = tempfile.mkdtemp(prefix="finfindr-cache-")
@@ -235,6 +236,7 @@ class IdentifyTests(unittest.TestCase):
             "temperature": (json or {}).get("temperature"),
             "seed": (json or {}).get("seed"),
             "verify": "The first image is the animal" in prompt,
+            "offlist_followup": "OFFLIST_FOLLOWUP" in prompt,
         })
         if model in self.fail_timeout:
             raise requests.Timeout("slow")
@@ -2021,6 +2023,97 @@ class IdentifyTests(unittest.TestCase):
         self.assertEqual(body["meta"]["verify_pass_rate"], 0)
         self.assertEqual(body["meta"]["verify_success_rate"], 0)
         self.assertIn("OFFLIST_FOLLOWUP", self.prompt())
+        self.assertTrue(any(c.get("offlist_followup") for c in self.captured.get("calls") or []))
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+
+    def test_skip_offlist_followup_flag_is_off_by_default(self):
+        self.assertIs(finfindr_server.skip_offlist_followup_enabled(), False)
+        self.assertIs(finfindr_server.flags_snapshot()["SKIP_OFFLIST_FOLLOWUP"], False)
+        self.assertIn("SKIP_OFFLIST_FOLLOWUP", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("SKIP_OFFLIST_FOLLOWUP=1")
+        self.assertEqual(error, "")
+        self.assertEqual(flags, {"FINFINDR_SKIP_OFFLIST_FOLLOWUP": True})
+
+    def test_skip_offlist_followup_off_matches_b17365c_followup_decision(self):
+        """Flag unset: the follow-up decision equals the b17365c predicate on every case."""
+        self.assertIs(finfindr_server.skip_offlist_followup_enabled(), False)
+        medium = [{"scientific_name": "Octopus vulgaris", "confidence": "medium", "off_list": False}]
+        high = [{"scientific_name": "Octopus vulgaris", "confidence": "high", "off_list": False}]
+        offlist = [{"scientific_name": "Octopus rubescens", "confidence": "medium", "off_list": True}]
+        mixed = medium + offlist
+        passing = {"decision": "MATCH", "scientific_name": "Octopus vulgaris", "certainty": "likely"}
+        failing = {"decision": "NO_MATCH", "scientific_name": "", "certainty": "unsure"}
+        cases = [
+            (medium, None, None),
+            (medium, None, "disabled"),
+            (medium, None, "timeout"),
+            (medium, None, "no_time"),
+            (medium, failing, "disabled"),
+            (medium, passing, "disabled"),
+            (high, None, "disabled"),
+            (high, None, "timeout"),
+            (offlist, None, "disabled"),
+            (offlist, None, "timeout"),
+            (mixed, None, "disabled"),
+            ([], None, "disabled"),
+            ([], None, "timeout"),
+        ]
+        now = time.perf_counter()
+        starts = [now, now - 1.0, now - 200.0, now - 10000.0]
+        compared = 0
+        for cands, ver, skipped in cases:
+            for started in starts:
+                old = bool(
+                    finfindr_server._needs_offlist_followup(cands, ver, skipped)
+                    and finfindr_server._time_left(started) >= 12
+                )
+                new_decision = finfindr_server._should_run_offlist_followup(cands, ver, skipped, started)
+                self.assertEqual(new_decision, old, (cands, ver, skipped, started, old, new_decision))
+                compared += 1
+        self.assertGreaterEqual(compared, 40)
+        # A case the old logic would fire must still fire with the flag unset,
+        # and must not fire when SKIP_OFFLIST_FOLLOWUP=1.
+        started = time.perf_counter()
+        self.assertTrue(
+            finfindr_server._needs_offlist_followup(medium, None, "timeout")
+            and finfindr_server._time_left(started) >= 12
+        )
+        self.assertTrue(finfindr_server._should_run_offlist_followup(medium, None, "timeout", started))
+        os.environ["FINFINDR_SKIP_OFFLIST_FOLLOWUP"] = "1"
+        try:
+            self.assertTrue(finfindr_server.skip_offlist_followup_enabled())
+            self.assertFalse(finfindr_server._should_run_offlist_followup(medium, None, "timeout", started))
+        finally:
+            os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+
+    def test_skip_offlist_followup_on_skips_the_call_and_keeps_first_pass(self):
+        """SKIP_OFFLIST_FOLLOWUP=1: no follow-up call; first-pass off-list handling is unchanged."""
+        os.environ["FINFINDR_SKIP_OFFLIST_FOLLOWUP"] = "1"
+        shared = (
+            "Photo quality: good\n"
+            "Confidence: medium\n"
+            "Scientific name: Octopus vulgaris\n"
+            "Candidate 1: Octopus vulgaris | Common octopus | medium | soft mantle with long arms and no eye spots\n"
+            "Candidate 2: Sepia officinalis | European common cuttlefish | low | broader finned mantle\n"
+            "Off-list 1: none | none | low | none\n"
+            "Off-list 2: none | none | low | none\n"
+        )
+        self.captured["model_text_by_model"] = {"grok-4": shared, "grok-4.7": shared}
+        self.captured["model_text"] = shared
+        # If the follow-up ran, this reply would prepend rubescens (as in the default-on test).
+        self.captured["offlist_text"] = (
+            "Off-list 1: Octopus rubescens | Red octopus | reddish body without eye spots\n"
+            "Off-list 2: none\n"
+        )
+        body = self.post_photo(lat="24.2", lng="-110.3", region="sea-of-cortez").get_json()
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], True)
+        self.assertFalse(any(c.get("offlist_followup") for c in self.captured.get("calls") or []))
+        self.assertTrue(body.get("candidates"))
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Octopus vulgaris")
+        self.assertFalse(body["candidates"][0].get("off_list"))
+        names = [c["scientific_name"] for c in body["candidates"]]
+        self.assertNotIn("Octopus rubescens", names)
+        self.assertNotEqual(body["certainty"], "confident")
 
     def test_health_and_commit_meta(self):
         os.environ["RENDER_GIT_COMMIT"] = "abc123"
@@ -5289,7 +5382,7 @@ class Ff34Tests(unittest.TestCase):
                 self.assertNotIn(value, dumped)
             flags = body["meta"]["flags"]
             self.assertEqual(set(flags), {
-                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "VERIFY",
+                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "VERIFY",
                 "DISCOVERY", "VERIFY_ACCEPT_LIKELY", "MODEL_CACHE", "EVAL_OVERRIDE", "INSTRUMENT", "SCOPE", "RANGE_KM",
                 "RANGE_MAX", "LOOKALIKE_MODEL", "FIRST_GUESS_MODEL", "XAI_SEED", "XAI_TEMPERATURE", "XAI_MODELS",
             })
@@ -5600,10 +5693,10 @@ class Ff34Tests(unittest.TestCase):
             self.assertIn("rejected", response.get_json()["error"], flags)
         self.assertEqual(self._model_calls(), 0)
 
-    def test_b_the_allowlist_is_exactly_the_five_feature_flags(self):
+    def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE"},  # FF-36 added the fifth
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
