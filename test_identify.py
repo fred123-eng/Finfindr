@@ -3604,7 +3604,235 @@ class IdentifyTests(unittest.TestCase):
             os.environ.pop("FINFINDR_SCOPE", None)
             os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
 
+    def test_ff36_no_name_terrestrial_phrases_and_exceptions_are_the_published_lists(self):
+        """Every phrase the rule uses is listed here so the PO can review the wording."""
+        self.assertEqual(finfindr_server.CLEARLY_TERRESTRIAL_PHRASES, (
+            "terrestrial mammal",
+            "land mammal",
+            "land animal",
+            "terrestrial animal",
+            "terrestrial pet",
+            "terrestrial canine",
+            "terrestrial feline",
+            "terrestrial carnivore",
+            "terrestrial bird",
+            "land bird",
+        ))
+        self.assertNotIn("not a marine animal", finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        self.assertNotIn("no marine animal", finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        for bare in ("cattle", "horse", "sheep", "goat", "cow", "dog", "cat", "terrestrial"):
+            self.assertNotIn(bare, finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        for phrase in finfindr_server.CLEARLY_TERRESTRIAL_PHRASES:
+            issue = "distant small %s on grass at a roadside gas station" % phrase
+            self.assertEqual(finfindr_server.no_name_land_phrase(issue, issue), phrase, phrase)
+            self.assertEqual(finfindr_server.clearly_terrestrial_phrase(issue), phrase, phrase)
+        self.assertEqual(finfindr_server.no_name_land_phrase(
+            "inland roadside scene; no marine animal is present",
+            "Photo issue: inland roadside scene; no marine animal is present",
+        ), "")
+        self.assertEqual(finfindr_server.no_name_land_phrase(
+            "shows birds (gulls), not a marine animal from the listed groups",
+            "Group: seabird",
+        ), "")
+        # Bare "terrestrial" and "semi-terrestrial", used in stored marine-iguana
+        # and ghost-crab replies, must not match.
+        self.assertEqual(finfindr_server.clearly_terrestrial_phrase(
+            "Alternative group considered: terrestrial lizard"
+        ), "")
+        self.assertEqual(finfindr_server.clearly_terrestrial_phrase(
+            "semi-terrestrial beach scavengers that dig burrows"
+        ), "")
+        self.assertEqual(finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES, (
+            "sea lion", "sealion", "seal", "walrus", "pinniped",
+            "sea otter", "otter", "polar bear", "penguin",
+            "marine iguana", "amblyrhynchus",
+            "sea turtle", "marine turtle",
+            "sea snake",
+            "gull", "tern", "pelican", "heron", "egret", "cormorant",
+            "frigatebird", "frigate bird", "booby", "tropicbird",
+            "oystercatcher", "plover", "curlew", "sandpiper", "yellowlegs",
+            "gannet", "albatross", "petrel", "shearwater", "skua", "jaeger",
+            "auk", "murre", "guillemot", "puffin",
+            "shorebird", "seabird", "sea bird", "wader", "wading bird", "osprey",
+            "kingfisher", "turnstone",
+            "dolphin", "whale", "porpoise", "orca", "manatee", "dugong", "cetacean",
+            "marine mammal", "marine reptile", "marine bird",
+            "land crab", "shore crab", "hermit crab",
+        ))
+        self.assertEqual(len(finfindr_server.CLEARLY_TERRESTRIAL_PHRASES), 10)
+        for required in (
+            "albatross", "frigatebird", "frigate bird", "petrel", "shearwater",
+            "skua", "gannet", "kingfisher", "sandpiper", "plover",
+            "oystercatcher", "turnstone", "land crab", "shore crab", "hermit crab",
+        ):
+            self.assertIn(required, finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES, required)
+        # "ghost crab" is not one of the three crab phrases the PO named.
+        self.assertNotIn("ghost crab", finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES)
+        # "land hermit crab" is covered by the contiguous phrase "hermit crab".
+        self.assertEqual(
+            finfindr_server.marine_on_land_exception("a land hermit crab on the dune"),
+            "hermit crab",
+        )
+
+    def test_ff36_no_name_terrestrial_phrase_is_not_marine_when_the_flag_is_on(self):
+        """The 29 Nov 2026 flag-on dog issue: no name, 'terrestrial mammal' in the issue line."""
+        self.inat_handler = self._lookup_dead
+        dog_none = (
+            "Photo quality: invalid\n"
+            "Photo issue: no marine or aquatic animal; distant small terrestrial mammal on grass at a roadside gas station\n"
+            "Common name: none\nScientific name: none\nGroup: none\n"
+            "Alternative group considered: none\nConfidence: high\n"
+            "Notes: Coordinates are inland West Virginia, and the only animal-like shape is a small dark quadruped on the lawn, not a cnidarian, crayfish, mussel, or fish.\n"
+            "Candidate 1: none | none | low | no aquatic animal is visible to identify\n"
+        )
+        data = {"region": "other", "sync": "1", "debug": "1", "verify": "0", "discovery": "0"}
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.captured["model_text"] = dog_none
+        off = self.post_photo(**data).get_json()
+        self.assertNotEqual(off.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", off["meta"])
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            on = self.post_photo(**data).get_json()
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertEqual(on.get("reason"), "not_marine")
+        self.assertEqual(on.get("message"), finfindr_server.NOT_MARINE_MESSAGE)
+        self.assertEqual(on["candidates"], [])
+        self.assertEqual(on["meta"]["land_rule"], {
+            "fired": True,
+            "no_name": True,
+            "via": "terrestrial_phrase",
+            "phrase": "terrestrial mammal",
+        })
+
+    def test_ff36_no_name_not_a_marine_animal_alone_is_still_not_enough(self):
+        self.inat_handler = self._lookup_dead
+        none = (
+            "Photo quality: invalid\nPhoto issue: inland roadside scene; no marine animal is present\n"
+            "Common name: none\nScientific name: none\nConfidence: low\n"
+            "Candidate 1: none | none | low | nothing\n"
+        )
+        data = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0"}
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            self.captured["model_text"] = none
+            body = self.post_photo(**data).get_json()
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertNotEqual(body.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", body["meta"])
+
+    def test_ff36_no_name_terrestrial_phrase_does_not_fire_on_marine_animals_on_land(self):
+        """Seals, sea lions, penguins, marine iguanas, seabirds, and turtles must never be flagged."""
+        self.inat_handler = self._lookup_dead
+        cases = (
+            ("distant terrestrial mammal hauled out on rocks, possibly a sea lion", "Group: marine mammal"),
+            ("land animal on the sand, a seal resting at the tide line", "Notes: harbor seal"),
+            ("terrestrial bird on the rocks; a penguin standing at the shore", "Group: penguin"),
+            ("terrestrial animal on shoreline rock, a marine iguana", "Group: marine reptile"),
+            ("terrestrial bird on the rocks, a gull", "Group: seabird"),
+            ("land animal on the beach, a sea turtle coming ashore", "Group: marine reptile"),
+            ("terrestrial mammal on a rock, looks like a walrus", ""),
+            ("land animal at the waterline, a sea otter", ""),
+            ("terrestrial bird? a pelican on the pier", ""),
+            ("land animal on the beach, a heron", ""),
+        )
+        data = {"region": "other", "sync": "1", "debug": "1", "verify": "0", "discovery": "0"}
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            for issue, extra in cases:
+                text = (
+                    "Photo quality: poor\nPhoto issue: %s\n"
+                    "Common name: none\nScientific name: none\n"
+                    "Confidence: low\n%s\n"
+                    "Candidate 1: none | none | low | outline only\n"
+                ) % (issue, extra)
+                self.captured["model_text"] = text
+                body = self.post_photo(**data).get_json()
+                self.assertNotEqual(body.get("reason"), "not_marine", issue)
+                self.assertNotIn("land_rule", body["meta"], issue)
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+
+
+    def test_ff36_no_name_every_exception_beats_every_fire_phrase_in_both_orders(self):
+        """An exception phrase in the Photo issue line blocks every fire phrase, either order."""
+        fires = finfindr_server.CLEARLY_TERRESTRIAL_PHRASES
+        exceptions = finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES
+        self.assertEqual(len(fires), 10)
+        self.assertGreaterEqual(len(exceptions), 1)
+        for fire in fires:
+            for exc in exceptions:
+                fire_first = "%s on the shore, looks like a %s" % (fire, exc)
+                exc_first = "a %s on the rocks; also described as a %s" % (exc, fire)
+                for order, issue in (("fire_first", fire_first), ("exc_first", exc_first)):
+                    with self.subTest(fire=fire, exc=exc, order=order):
+                        self.assertEqual(
+                            finfindr_server.clearly_terrestrial_phrase(issue),
+                            fire,
+                        )
+                        self.assertTrue(finfindr_server.marine_on_land_exception(issue), issue)
+                        self.assertEqual(
+                            finfindr_server.no_name_land_phrase(issue, issue),
+                            "",
+                            issue,
+                        )
+
+    def test_ff36_named_cattle_egret_and_horse_conch_are_not_rejected_by_the_new_phrases(self):
+        """Bare livestock words must not reject a named marine animal when the flag is on."""
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            self.inat_handler = self._land_handler(
+                "Ardea alba", "Great Egret", "Aves",
+                [{"name": "Aves", "rank": "class"}, {"name": "Ardeidae", "rank": "family"}],
+            )
+            egret = (
+                "Photo quality: good\nPhoto issue: none\n"
+                "Common name: Great Egret\nScientific name: Ardea alba\n"
+                "Group: heron/egret\nConfidence: high\n"
+                "Notes: Not a Cattle Egret; the bill and breeding plumes match Ardea alba.\n"
+                "Candidate 1: Ardea alba | Great Egret | high | long black legs and a yellow bill\n"
+            )
+            self.captured["model_text"] = egret
+            body = self.post_photo(region="sea-of-cortez", sync="1", debug="1", verify="0", discovery="0").get_json()
+            self.assertNotEqual(body.get("reason"), "not_marine")
+            self.assertEqual(body["candidates"][0]["scientific_name"], "Ardea alba")
+            self.assertNotIn("land_rule", body["meta"])
+
+            self.inat_handler = self._land_handler(
+                "Triplofusus princeps", "Horse Conch", "Mollusca",
+                [{"name": "Mollusca", "rank": "phylum"}, {"name": "Gastropoda", "rank": "class"}],
+            )
+            conch = (
+                "Photo quality: good\nPhoto issue: none\n"
+                "Common name: Horse Conch\nScientific name: Triplofusus princeps\n"
+                "Group: gastropod\nConfidence: medium\n"
+                "Notes: This is the horse conch, a marine snail.\n"
+                "Candidate 1: Triplofusus princeps | Horse Conch | medium | a large orange marine snail\n"
+            )
+            self.captured["model_text"] = conch
+            snail = self.post_photo(region="sea-of-cortez", sync="1", debug="1", verify="0", discovery="0").get_json()
+            self.assertNotEqual(snail.get("reason"), "not_marine")
+            self.assertEqual(snail["candidates"][0]["scientific_name"], "Triplofusus princeps")
+            self.assertNotIn("land_rule", snail["meta"])
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+
+    def test_ff36_no_name_land_rule_does_not_change_the_identify_prompt(self):
+        species = [{"scientific": "Thalassoma lucasanum", "common": "Cortez Rainbow Wrasse", "group": "fishes"}]
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        off = finfindr_server.assemble_prompt("Sea of Cortez / La Paz", species, False, 24.14, -110.31)
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            on = finfindr_server.assemble_prompt("Sea of Cortez / La Paz", species, False, 24.14, -110.31)
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertEqual(on, off)
+        self.assertIn("Reply in this exact format", off)
+
     def test_ff27_in_region_marine_answer_is_unchanged_when_the_flag_is_on(self):
+
         os.environ.pop("FINFINDR_NOT_IN_REGION", None)
         off = self.post_photo(region="sea-of-cortez", debug="1", verify="0", discovery="0").get_json()
         os.environ["FINFINDR_NOT_IN_REGION"] = "1"

@@ -5278,6 +5278,91 @@ def text_says_not_marine(text):
     return bool(_CLEAR_LAND_ANIMAL.search(text or ""))
 
 
+# FF-36 no-name land phrases (attempted change, flag-gated, default OFF).
+# Used only when FINFINDR_LAND_NOT_MARINE is on and there is no scientific name.
+# The Photo issue line must contain one of these phrases. "Not a marine animal"
+# alone is not enough. Bare livestock words (cattle, horse, sheep, goat, cow,
+# dog, cat) are not in this list: they collide with named marine replies
+# (Cattle Egret, horse conch) and must not be applied when a marine name is
+# present. Bare "terrestrial" is also omitted: stored marine-iguana and ghost-crab
+# replies use "terrestrial iguana/lizard" and "semi-terrestrial".
+CLEARLY_TERRESTRIAL_PHRASES = (
+    "terrestrial mammal",
+    "land mammal",
+    "land animal",
+    "terrestrial animal",
+    "terrestrial pet",
+    "terrestrial canine",
+    "terrestrial feline",
+    "terrestrial carnivore",
+    "terrestrial bird",
+    "land bird",
+)
+
+# If any of these appear in the Photo issue line or the rest of the model reply,
+# the no-name terrestrial-phrase rule must not fire. These are marine or coastal
+# animals that sit on land, rocks, or beaches.
+MARINE_ON_LAND_EXCEPTION_PHRASES = (
+    "sea lion", "sealion", "seal", "walrus", "pinniped",
+    "sea otter", "otter", "polar bear", "penguin",
+    "marine iguana", "amblyrhynchus",
+    "sea turtle", "marine turtle",
+    "sea snake",
+    "gull", "tern", "pelican", "heron", "egret", "cormorant",
+    "frigatebird", "frigate bird", "booby", "tropicbird",
+    "oystercatcher", "plover", "curlew", "sandpiper", "yellowlegs",
+    "gannet", "albatross", "petrel", "shearwater", "skua", "jaeger",
+    "auk", "murre", "guillemot", "puffin",
+    "shorebird", "seabird", "sea bird", "wader", "wading bird", "osprey",
+    "kingfisher", "turnstone",
+    "dolphin", "whale", "porpoise", "orca", "manatee", "dugong", "cetacean",
+    "marine mammal", "marine reptile", "marine bird",
+    # PO 29 Nov 2026, 9:05 PM ET: contiguous crab phrases only.
+    # "hermit crab" also matches "land hermit crab". "ghost crab" is not
+    # added; it is not one of the three phrases the PO named.
+    "land crab", "shore crab", "hermit crab",
+)
+
+
+def _phrase_regex(phrases):
+    escaped = [re.escape(item) for item in sorted(phrases, key=len, reverse=True)]
+    return re.compile(r"\b(?:%s)\b" % "|".join(escaped), re.IGNORECASE)
+
+
+_CLEARLY_TERRESTRIAL = _phrase_regex(CLEARLY_TERRESTRIAL_PHRASES)
+_MARINE_ON_LAND_EXCEPTION = _phrase_regex(MARINE_ON_LAND_EXCEPTION_PHRASES)
+
+
+def clearly_terrestrial_phrase(issue):
+    """The first clearly terrestrial phrase in the Photo issue line, else ''."""
+    match = _CLEARLY_TERRESTRIAL.search(issue or "")
+    return match.group(0).lower() if match else ""
+
+
+def marine_on_land_exception(text):
+    """The first marine-on-land exception phrase in the text, else ''."""
+    match = _MARINE_ON_LAND_EXCEPTION.search(text or "")
+    return match.group(0).lower() if match else ""
+
+
+def no_name_land_phrase(issue, full_text=""):
+    """The terrestrial phrase that should make a no-name reply NOT_MARINE, else ''.
+
+    The Photo issue line must contain a clearly terrestrial phrase. "Not a
+    marine animal" alone is not enough. If the issue line or the rest of the
+    model reply names a marine-on-land animal (seal, sea lion, penguin,
+    marine iguana, seabird, sea turtle, and the rest of
+    MARINE_ON_LAND_EXCEPTION_PHRASES), this returns '' so the rule does not fire.
+    Used only when FINFINDR_LAND_NOT_MARINE is on and there is no scientific name.
+    """
+    phrase = clearly_terrestrial_phrase(issue)
+    if not phrase:
+        return ""
+    if marine_on_land_exception(issue) or marine_on_land_exception(full_text):
+        return ""
+    return phrase
+
+
 def mark_unlisted_candidates(candidates, species):
     """A medium or low name that is not in the regional list is an off-list proposal."""
     listed = {(item.get("scientific") or "").lower() for item in species or [] if isinstance(item, dict)}
@@ -7187,7 +7272,13 @@ def _identify_with_nature(
     # Gate 2. Resolved non-marine ancestry stops. Unresolved ancestry does not.
     named = candidates[0]["scientific_name"] if candidates else ""
     taxon_status = taxon_in_scope(named) if named else None
-    if taxon_status is False or (taxon_status is None and text_says_not_marine("\n".join([text, photo_issue]))):
+    # FF-36 no-name phrase rule: flag on, no scientific name, a clearly
+    # terrestrial phrase in the Photo issue line. "Not a marine animal" alone
+    # is not enough. Marine-on-land animals are excluded.
+    no_name_phrase = ""
+    if (not named) and land_not_marine_enabled() and scope_setting() == "marine":
+        no_name_phrase = no_name_land_phrase(photo_issue, text)
+    if taxon_status is False or (taxon_status is None and text_says_not_marine("\n".join([text, photo_issue]))) or no_name_phrase:
         meta = _identification_meta(
             mode, sent, available, truncated, source, list_fetch_ms, model_ms,
             tokens, token_source, answered, image_px, fallback_used, attempts,
@@ -7201,6 +7292,13 @@ def _identify_with_nature(
         apply_verify_rates(meta, False, False, 0, 0, "not_marine")
         if named and land_not_marine_enabled() and scope_setting() == "marine" and static_land_genus(named):
             meta["land_rule"] = {"fired": True, "genus": static_land_genus(named)}
+        elif no_name_phrase:
+            meta["land_rule"] = {
+                "fired": True,
+                "no_name": True,
+                "via": "terrestrial_phrase",
+                "phrase": no_name_phrase,
+            }
         _apply_model_bundle(meta, result, final_source_for(candidates[0] if candidates else None))
         meta = stamp_meta(meta, request_started)
         if fg_decision is not None:
