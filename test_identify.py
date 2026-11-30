@@ -142,6 +142,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("XAI_PRIMARY_TIMEOUT", None)
         os.environ.pop("XAI_FALLBACK_TIMEOUT", None)
         os.environ.pop("FINFINDR_TIME_BUDGET", None)
+        os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
         os.environ.pop("MAX_IMAGE_PX", None)
         os.environ.pop("FINFINDR_DISCOVERY", None)
         os.environ.pop("FINFINDR_RANGE_KM", None)
@@ -751,7 +752,230 @@ class IdentifyTests(unittest.TestCase):
         self.assertFalse(response.get_json()["meta"]["fallback_used"])
         self.assertEqual(response.get_json()["certainty"], "unsure")
         self.assertNotIn("error", response.get_json())
+
         self.assertIn("taking too long", response.get_json()["message"])
+
+    def test_timeout_unsure_flag_is_off_by_default(self):
+        os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+        self.assertFalse(finfindr_server.timeout_unsure_enabled())
+        for value in ("0", "false", "off", "no"):
+            os.environ["FINFINDR_TIMEOUT_UNSURE"] = value
+            try:
+                self.assertFalse(finfindr_server.timeout_unsure_enabled(), value)
+            finally:
+                os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+
+    def test_timeout_unsure_off_matches_cbaeb24_timeout_result(self):
+        """Flag unset: a 180s main-identify timeout stays status=timeout, as on cbaeb24."""
+        os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.fail_timeout = {"grok-4.7"}
+        try:
+            self.assertFalse(finfindr_server.timeout_unsure_enabled())
+            self.assertFalse(finfindr_server.skip_offlist_followup_enabled())
+            timed_out = {
+                "ok": False,
+                "error": "timeout",
+                "reports": [{"ok": False, "error": "timeout", "model": "grok-4.7"}],
+            }
+            self.assertTrue(finfindr_server.main_identify_timed_out(timed_out))
+            self.assertFalse(
+                finfindr_server.timeout_unsure_enabled()
+                and finfindr_server.main_identify_timed_out(timed_out)
+            )
+            response = self.post_photo()
+            async_resp = self.client.post(
+                "/identify",
+                data={"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(async_resp.status_code, 202)
+            job = async_resp.get_json()
+            deadline = time.time() + 8
+            status = None
+            while time.time() < deadline:
+                status = self.client.get("/identify/status/" + job["job_id"]).get_json()
+                if status["status"] in ("done", "timeout"):
+                    break
+                time.sleep(0.05)
+        finally:
+            os.environ.pop("XAI_MODELS", None)
+            self.fail_timeout = set()
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["reason"], "timeout")
+        self.assertIn("taking too long", body["message"])
+        self.assertEqual(body["message"], "Identification is taking too long. Please try again.")
+        self.assertEqual(body["candidates"], [])
+        self.assertEqual(body["result_text"], "")
+        self.assertIsNone(body.get("discovery"))
+        self.assertNotIn("timeout_unsure", body["meta"])
+        self.assertEqual(body["meta"]["verify_skipped"], "model_timeout")
+        self.assertEqual(body["meta"]["budget_s"], 240)
+        self.assertEqual(finfindr_server.job_wall_seconds(), 240)
+        self.assertEqual(status["status"], "timeout")
+        self.assertEqual(status["result"]["reason"], "timeout")
+        self.assertNotIn("timeout_unsure", status["result"]["meta"])
+        self.assertEqual(body["meta"]["flags"]["TIMEOUT_UNSURE"], False)
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+
+    def test_timeout_unsure_returns_completed_unsure_with_no_species(self):
+        os.environ["FINFINDR_TIMEOUT_UNSURE"] = "1"
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.fail_timeout = {"grok-4.7"}
+        try:
+            self.assertTrue(finfindr_server.timeout_unsure_enabled())
+            self.assertFalse(finfindr_server.skip_offlist_followup_enabled())
+            response = self.post_photo(debug="1", verify="0", discovery="0", models="grok-4.7")
+        finally:
+            os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+            os.environ.pop("XAI_MODELS", None)
+            self.fail_timeout = set()
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertNotEqual(body.get("reason"), "timeout")
+        self.assertNotIn("reason", body)
+        self.assertEqual(body["candidates"], [])
+        self.assertEqual(body["result_text"], "")
+        self.assertIsNone(body.get("discovery"))
+        self.assertEqual(body["message"], finfindr_server.TIMEOUT_UNSURE_MESSAGE)
+        self.assertEqual(body["message"], "Not sure from this photo. Please try again.")
+        self.assertNotIn("taking too long", (body.get("message") or "").lower())
+        blob = json.dumps({k: v for k, v in body.items() if k != "meta"})
+        self.assertNotRegex(blob.lower(), r"thalassoma|lucasanum|likely|confident")
+        self.assertTrue(body["meta"]["timeout_unsure"])
+        self.assertIn("model_call_ms", body["meta"])
+        self.assertIsInstance(body["meta"]["model_call_ms"], int)
+        self.assertEqual(body["meta"]["verify_skipped"], "timeout_unsure")
+        self.assertEqual(body["meta"]["budget_s"], 240)
+        self.assertEqual(len(self.captured["calls"]), 1)
+        self.assertIs(body["meta"]["flags"]["TIMEOUT_UNSURE"], True)
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+
+    def test_timeout_unsure_async_job_is_done_not_timeout(self):
+        os.environ["FINFINDR_TIMEOUT_UNSURE"] = "1"
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.fail_timeout = {"grok-4.7"}
+        try:
+            response = self.client.post(
+                "/identify",
+                data={
+                    "image": (io.BytesIO(jpeg_bytes()), "reef.jpg"),
+                    "debug": "1",
+                    "verify": "0",
+                    "discovery": "0",
+                    "models": "grok-4.7",
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(response.status_code, 202)
+            job = response.get_json()
+            deadline = time.time() + 8
+            status = None
+            while time.time() < deadline:
+                status = self.client.get("/identify/status/" + job["job_id"]).get_json()
+                if status["status"] in ("done", "timeout"):
+                    break
+                time.sleep(0.05)
+        finally:
+            os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+            os.environ.pop("XAI_MODELS", None)
+            self.fail_timeout = set()
+        self.assertEqual(status["status"], "done")
+        self.assertEqual(status["result"]["certainty"], "unsure")
+        self.assertNotEqual(status["result"].get("reason"), "timeout")
+        self.assertNotIn("reason", status["result"])
+        self.assertEqual(status["result"]["candidates"], [])
+        self.assertEqual(status["result"]["result_text"], "")
+        self.assertEqual(status["result"]["message"], "Not sure from this photo. Please try again.")
+        self.assertTrue(status["result"]["meta"]["timeout_unsure"])
+        self.assertIn("model_call_ms", status["result"]["meta"])
+        self.assertEqual(status["result"]["meta"]["budget_s"], 240)
+        self.assertIs(status["result"]["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+
+    def test_timeout_unsure_is_not_used_when_the_other_model_answered(self):
+        os.environ["FINFINDR_TIMEOUT_UNSURE"] = "1"
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        self.fail_timeout = {"grok-4.7"}
+        try:
+            response = self.post_photo(debug="1", verify="0", discovery="0")
+        finally:
+            os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+            self.fail_timeout = set()
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["meta"]["final_source"], "grok-4")
+        self.assertNotIn("timeout_unsure", body["meta"])
+        self.assertIn("Cortez Rainbow Wrasse", body["result_text"])
+        self.assertNotEqual(body["certainty"], "unsure")
+        self.assertEqual(body["meta"]["budget_s"], 240)
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+
+    def test_timeout_unsure_eval_flag_reads_back_on_override_meta(self):
+        os.environ.pop("FINFINDR_TIMEOUT_UNSURE", None)
+        os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.fail_timeout = {"grok-4.7"}
+        try:
+            self.assertFalse(finfindr_server.timeout_unsure_enabled())
+            self.assertFalse(finfindr_server.skip_offlist_followup_enabled())
+            response = self.client.post(
+                "/identify",
+                data={
+                    "image": (io.BytesIO(jpeg_bytes()), "reef.jpg"),
+                    "sync": "1",
+                    "debug": "1",
+                    "verify": "0",
+                    "discovery": "0",
+                    "models": "grok-4.7",
+                },
+                content_type="multipart/form-data",
+                headers={
+                    "X-FinFindr-Eval-Token": FF34_TOKEN,
+                    "X-FinFindr-Eval-Flags": "TIMEOUT_UNSURE=1",
+                },
+            )
+        finally:
+            os.environ.pop("FINFINDR_EVAL_OVERRIDE", None)
+            os.environ.pop("FINFINDR_EVAL_TOKEN", None)
+            os.environ.pop("XAI_MODELS", None)
+            self.fail_timeout = set()
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["meta"]["eval_override"]["flags"], {"TIMEOUT_UNSURE": True})
+        self.assertNotIn("SKIP_OFFLIST_FOLLOWUP", body["meta"]["eval_override"]["flags"])
+        self.assertIs(body["meta"]["flags"]["TIMEOUT_UNSURE"], False)
+        self.assertIs(body["meta"]["flags"]["SKIP_OFFLIST_FOLLOWUP"], False)
+        self.assertTrue(body["meta"]["timeout_unsure"])
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertNotIn("reason", body)
+        self.assertEqual(body["candidates"], [])
+        self.assertEqual(body["message"], "Not sure from this photo. Please try again.")
+        self.assertEqual(len(self.captured["calls"]), 1)
+
+    def test_timeout_unsure_ui_shows_not_sure_yet(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('job.status === "done" || job.status === "timeout"', page)
+        self.assertIn("function showUnsure", page)
+        self.assertIn("data.meta.timeout_unsure", page)
+        self.assertIn('card.querySelector("h3").textContent = "Not sure yet"', page)
+        self.assertIn("Not sure from this photo. Please try again.", page)
+        # A timeout-unsure result must not use the photo-rejection wording.
+        unsure_idx = page.index("function showUnsure")
+        snippet = page[unsure_idx:unsure_idx + 800]
+        self.assertNotIn("Can't identify from this photo", snippet)
+        self.assertNotIn("not clear enough to identify", snippet)
+        # Existing empty-name UNSURE (not timeout_unsure) still uses photo rejection.
+        reject_idx = page.index("function showPhotoRejection")
+        reject = page[reject_idx:page.index("function showUnsure")]
+        self.assertIn("Can't identify from this photo", reject)
 
     def test_short_list_is_stable_and_incomplete_lists_are_not_cached(self):
         query = finfindr_server.species_query_for(
@@ -5236,7 +5460,7 @@ class UnsurePromoteTests(unittest.TestCase):
 
 FF34_ENV = (
     "FINFINDR_UNSURE_PROMOTE", "FINFINDR_NOT_IN_REGION", "FINFINDR_LOOKALIKE_PASS", "FINFINDR_FIRST_GUESS",
-    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT",
+    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE",
 )
 FF34_TOKEN = "ff34-test-token-8c1f6a0d"
 FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
@@ -5382,7 +5606,7 @@ class Ff34Tests(unittest.TestCase):
                 self.assertNotIn(value, dumped)
             flags = body["meta"]["flags"]
             self.assertEqual(set(flags), {
-                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "VERIFY",
+                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "VERIFY",
                 "DISCOVERY", "VERIFY_ACCEPT_LIKELY", "MODEL_CACHE", "EVAL_OVERRIDE", "INSTRUMENT", "SCOPE", "RANGE_KM",
                 "RANGE_MAX", "LOOKALIKE_MODEL", "FIRST_GUESS_MODEL", "XAI_SEED", "XAI_TEMPERATURE", "XAI_MODELS",
             })
@@ -5696,7 +5920,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")

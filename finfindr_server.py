@@ -564,6 +564,19 @@ function showPhotoRejection(card, data) {
   card.querySelector(".result-body").appendChild(note);
 }
 
+function showUnsure(card, data) {
+  card.querySelector("h3").textContent = "Not sure yet";
+  card.querySelector("h3").classList.add("unsure-title");
+  const sciWrap = card.querySelector(".scientific");
+  if (sciWrap) sciWrap.hidden = true;
+  const conf = card.querySelector(".confidence");
+  if (conf) conf.textContent = "";
+  const note = document.createElement("p");
+  note.className = "quiet-note";
+  note.textContent = data.message || "Not sure from this photo. Please try again.";
+  card.querySelector(".result-body").appendChild(note);
+}
+
 function showDiscovery(card, data) {
   const discovery = data.discovery;
   const body = card.querySelector(".result-body");
@@ -895,6 +908,8 @@ async function handleFile(file) {
         }
         if (data.discovery && data.discovery.type === "off_list") appendExternalRange(card, data.discovery);
         showNotInRegion(card, data);
+      } else if (data.meta && data.meta.timeout_unsure) {
+        showUnsure(card, data);
       } else {
         showPhotoRejection(card, data);
       }
@@ -2988,11 +3003,13 @@ def _identification_meta(mode, sent, available, truncated, source, list_ms, mode
 
 
 def _log_identification(region_id, meta):
-    app.logger.info(
+    line = (
         "identify region=%s list_mode=%s species_sent=%s species_available=%s "
         "prompt_tokens=%s prompt_tokens_source=%s list_fetch_ms=%s model_call_ms=%s "
         "list_source=%s truncated=%s model=%s image_px=%s fallback_used=%s attempts=%s "
-        "verify_used=%s verify_skipped=%s verify_ms=%s verify_success_rate=%s",
+        "verify_used=%s verify_skipped=%s verify_ms=%s verify_success_rate=%s"
+    )
+    args = [
         region_id,
         meta["species_list_mode"],
         meta["species_sent"],
@@ -3011,7 +3028,11 @@ def _log_identification(region_id, meta):
         meta.get("verify_skipped"),
         meta.get("verify_ms"),
         meta.get("verify_success_rate"),
-    )
+    ]
+    if meta.get("timeout_unsure"):
+        line += " timeout_unsure=%s"
+        args.append(True)
+    app.logger.info(line, *args)
 
 
 def _attempt_record(model, elapsed_ms, ok, error=None):
@@ -3171,6 +3192,38 @@ def model_call_timeout():
 def job_wall_seconds():
     """Hard cap for one identification. Default 240s, above the measured 109s max."""
     return _env_seconds("FINFINDR_JOB_WALL", 240, 60, 360)
+
+
+TIMEOUT_UNSURE_FLAG = "FINFINDR_TIMEOUT_UNSURE"
+TIMEOUT_UNSURE_MESSAGE = "Not sure from this photo. Please try again."
+
+
+def timeout_unsure_enabled():
+    """FINFINDR_TIMEOUT_UNSURE=1 returns a completed UNSURE after a 180s main-call timeout. Default OFF.
+
+    When unset or off, a 180s main-identify timeout stays job status=timeout, as on cbaeb24.
+    When on, that timeout finishes as done with certainty=unsure and no species name.
+    There is no retry. The 240s job wall is unchanged. An authorised eval request may
+    set it for one request through the eval flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(TIMEOUT_UNSURE_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(TIMEOUT_UNSURE_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def main_identify_timed_out(result):
+    """True only when every main identify call ended at the 180s model cap."""
+    if not result or result.get("ok"):
+        return False
+    reports = result.get("reports") or []
+    if reports:
+        return all(
+            (not report.get("ok") and (report.get("error") or "") == "timeout")
+            for report in reports
+        )
+    return result.get("error") == "timeout"
 
 
 _JOB_ID = contextvars.ContextVar("finfindr_job_id", default=None)
@@ -6117,7 +6170,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6243,6 +6296,7 @@ def flags_snapshot():
             "XAI_SEED": resolve_seed(),
             "XAI_TEMPERATURE": XAI_TEMPERATURE,
             "XAI_MODELS": _safe_value(",".join(configured_models())),
+            "TIMEOUT_UNSURE": timeout_unsure_enabled(),
         }
     finally:
         _EVAL_OVERRIDES.reset(token)
@@ -6999,13 +7053,25 @@ def _identify_with_nature(
             }
             if reason:
                 body["reason"] = reason
+            if timeout_unsure_enabled() and main_identify_timed_out(result):
+                # Completed UNSURE, not job status=timeout. No species name, no retry.
+                body.pop("reason", None)
+                body["message"] = TIMEOUT_UNSURE_MESSAGE
         total_ms = int(round((time.monotonic() - request_started) * 1000))
+        skipped = "model_failed"
+        if result.get("error") == "timeout":
+            if body.get("reason") != "timeout":
+                skipped = "timeout_unsure"
+            else:
+                skipped = "model_timeout"
         meta = _identification_meta(
             mode, sent, available, truncated, source, list_fetch_ms, model_ms,
             None, "unavailable", answered, image_px, fallback_used, attempts,
-            False, 0, 0, total_ms, "model_timeout" if result.get("error") == "timeout" else "model_failed",
+            False, 0, 0, total_ms, skipped,
             list_wait_s=list_wait_s, waited_out=waited_out,
         )
+        if skipped == "timeout_unsure":
+            meta["timeout_unsure"] = True
         apply_verify_rates(meta, False, False, 0, 0, meta["verify_skipped"])
         _apply_model_bundle(meta, result)
         meta = stamp_meta(meta, request_started)
