@@ -1,0 +1,2214 @@
+{
+ "land_dog_on": {
+  "body": {
+   "candidates": [],
+   "certainty": "unsure",
+   "discovery": null,
+   "message": "FinFindr focuses on marine animal identification only. Please upload a photo of a marine animal.",
+   "meta": {
+    "agreement": false,
+    "attempts": [
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     }
+    ],
+    "evidence": [
+     "not_marine"
+    ],
+    "external_calls": 2,
+    "fallback_used": false,
+    "final_source": "grok-4.7",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": true,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "land_rule": {
+     "fired": true,
+     "genus": "canis"
+    },
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Canis familiaris"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nPhoto issue: none\nCommon name: Domestic dog\nScientific name: Canis familiaris\nConfidence: high\nCandidate 1: Canis familiaris | Domestic dog | high | a dog on grass\n",
+      "system_fingerprint": "",
+      "top": "Canis familiaris"
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "not_marine",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "not_marine",
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "",
+    "waited_out": false
+   },
+   "photo_quality": "good",
+   "reason": "not_marine",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": ""
+  },
+  "model_calls": 1
+ },
+ "land_poor_dog_on": {
+  "body": {
+   "candidates": [],
+   "certainty": "unsure",
+   "discovery": null,
+   "message": "FinFindr focuses on marine animal identification only. Please upload a photo of a marine animal.",
+   "meta": {
+    "agreement": false,
+    "attempts": [
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     }
+    ],
+    "evidence": [
+     "not_marine"
+    ],
+    "external_calls": 2,
+    "fallback_used": false,
+    "final_source": "grok-4.7",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": true,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "land_rule": {
+     "fired": true,
+     "genus": "canis"
+    },
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "low",
+        "rank": 1,
+        "scientific_name": "Canis lupus familiaris"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: poor\nPhoto issue: tiny and distant\nCommon name: Domestic dog\nScientific name: Canis lupus familiaris\nConfidence: low\nCandidate 1: Canis lupus familiaris | Domestic dog | low | dark quadruped\n",
+      "system_fingerprint": "",
+      "top": "Canis lupus familiaris"
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "poor",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "not_marine",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "not_marine",
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "",
+    "waited_out": false
+   },
+   "photo_quality": "poor",
+   "reason": "not_marine",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": ""
+  },
+  "model_calls": 1
+ },
+ "likely_crab": {
+  "body": {
+   "candidates": [
+    {
+     "common_name": "Sally Lightfoot Crab",
+     "confidence": "medium",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "high",
+       "model": "grok-4.7",
+       "rank": 1
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Grapsus grapsus",
+     "trait": "dark speckled carapace, red legs"
+    },
+    {
+     "common_name": "Pacific Mottled Shore Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4.7",
+       "rank": 2
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Pachygrapsus socius",
+     "trait": "duller mottled shore crab"
+    },
+    {
+     "common_name": "Lumpy Claw Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4.7",
+       "rank": 3
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Eriphia squamata",
+     "trait": "heavier lumpy claws"
+    }
+   ],
+   "certainty": "likely",
+   "discovery": null,
+   "meta": {
+    "agreement": false,
+    "answer_final": {
+     "certainty": "likely",
+     "name": "Grapsus grapsus"
+    },
+    "attempts": [
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     }
+    ],
+    "discovery_checked": false,
+    "evidence": [
+     "photo_good"
+    ],
+    "external_calls": 18,
+    "fallback_used": false,
+    "features": {
+     "ff28a_color_check": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "clash_card_only": false,
+      "clash_with_common_name": false,
+      "enabled": false,
+      "fired": false,
+      "reason": "no_clash"
+     },
+     "first_guess": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "inland_off_list": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "eligible": false,
+      "enabled": false,
+      "fired": false,
+      "focus_off_list": false,
+      "range_extension": false,
+      "reason": "disabled"
+     },
+     "lookalike": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "chosen": "",
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "not_in_region": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "gps_in_region": null,
+      "reason": "disabled",
+      "records_in_radius": null,
+      "worms_brackish": null,
+      "worms_freshwater": null,
+      "worms_marine": null,
+      "worms_terrestrial": null
+     },
+     "unsure_promote": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "decision_ref": "meta.ff28_decision",
+      "enabled": false,
+      "fired": false,
+      "path": "",
+      "reason": "disabled"
+     },
+     "verify_accept_likely": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": true,
+      "fired": false,
+      "reason": "not_verified"
+     }
+    },
+    "final_source": "grok-4.7",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "inland_off_list": false,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Grapsus grapsus"
+       },
+       {
+        "confidence": "low",
+        "rank": 2,
+        "scientific_name": "Pachygrapsus socius"
+       },
+       {
+        "confidence": "low",
+        "rank": 3,
+        "scientific_name": "Eriphia squamata"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n",
+      "system_fingerprint": "",
+      "top": "Grapsus grapsus"
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "disabled",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "disabled",
+    "verify_succeeded": false,
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "disabled",
+    "waited_out": false
+   },
+   "notable_note": "",
+   "photo_quality": "good",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n"
+  },
+  "model_calls": 1
+ },
+ "model_timeout": {
+  "body": {
+   "candidates": [],
+   "certainty": "unsure",
+   "discovery": null,
+   "message": "Identification is taking too long. Please try again.",
+   "meta": {
+    "agreement": false,
+    "attempts": [
+     {
+      "error": "timeout",
+      "model": "grok-4.7",
+      "ok": false,
+      "timing": {
+       "completion_tokens": null,
+       "error": "timeout",
+       "headers_arrived": false,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": null,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": false,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": null,
+      "error": "timeout",
+      "headers_arrived": false,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": null,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": false,
+      "role": "identify"
+     }
+    ],
+    "external_calls": 1,
+    "fallback_used": false,
+    "final_source": "",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [],
+      "error": "timeout",
+      "ok": false,
+      "reply": "",
+      "system_fingerprint": "",
+      "top": ""
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "prompt_tokens": null,
+    "prompt_tokens_source": "unavailable",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "model_timeout",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "model_timeout",
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "",
+    "waited_out": false
+   },
+   "photo_quality": "good",
+   "reason": "timeout",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": ""
+  },
+  "model_calls": 1
+ },
+ "paired_likely": {
+  "body": {
+   "candidates": [
+    {
+     "common_name": "Sally Lightfoot Crab",
+     "confidence": "medium",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "high",
+       "model": "grok-4",
+       "rank": 1
+      },
+      {
+       "confidence": "high",
+       "model": "grok-4.7",
+       "rank": 1
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Grapsus grapsus",
+     "trait": "dark speckled carapace, red legs"
+    },
+    {
+     "common_name": "Pacific Mottled Shore Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4",
+       "rank": 2
+      },
+      {
+       "confidence": "low",
+       "model": "grok-4.7",
+       "rank": 2
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Pachygrapsus socius",
+     "trait": "duller mottled shore crab"
+    },
+    {
+     "common_name": "Lumpy Claw Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4",
+       "rank": 3
+      },
+      {
+       "confidence": "low",
+       "model": "grok-4.7",
+       "rank": 3
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Eriphia squamata",
+     "trait": "heavier lumpy claws"
+    }
+   ],
+   "certainty": "likely",
+   "discovery": null,
+   "meta": {
+    "agreement": true,
+    "answer_final": {
+     "certainty": "likely",
+     "name": "Grapsus grapsus"
+    },
+    "attempts": [
+     {
+      "model": "grok-4",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     },
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     },
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     }
+    ],
+    "discovery_checked": false,
+    "evidence": [
+     "photo_good"
+    ],
+    "external_calls": 2,
+    "fallback_used": false,
+    "features": {
+     "ff28a_color_check": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "clash_card_only": false,
+      "clash_with_common_name": false,
+      "enabled": false,
+      "fired": false,
+      "reason": "no_clash"
+     },
+     "first_guess": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "inland_off_list": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "eligible": false,
+      "enabled": false,
+      "fired": false,
+      "focus_off_list": false,
+      "range_extension": false,
+      "reason": "disabled"
+     },
+     "lookalike": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "chosen": "",
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "not_in_region": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "gps_in_region": null,
+      "reason": "disabled",
+      "records_in_radius": null,
+      "worms_brackish": null,
+      "worms_freshwater": null,
+      "worms_marine": null,
+      "worms_terrestrial": null
+     },
+     "unsure_promote": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "decision_ref": "meta.ff28_decision",
+      "enabled": false,
+      "fired": false,
+      "path": "",
+      "reason": "disabled"
+     },
+     "verify_accept_likely": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": true,
+      "fired": false,
+      "reason": "not_verified"
+     }
+    },
+    "final_source": "both",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "inland_off_list": false,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Grapsus grapsus"
+       },
+       {
+        "confidence": "low",
+        "rank": 2,
+        "scientific_name": "Pachygrapsus socius"
+       },
+       {
+        "confidence": "low",
+        "rank": 3,
+        "scientific_name": "Eriphia squamata"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n",
+      "system_fingerprint": "",
+      "top": "Grapsus grapsus"
+     },
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Grapsus grapsus"
+       },
+       {
+        "confidence": "low",
+        "rank": 2,
+        "scientific_name": "Pachygrapsus socius"
+       },
+       {
+        "confidence": "low",
+        "rank": 3,
+        "scientific_name": "Eriphia squamata"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n",
+      "system_fingerprint": "",
+      "top": "Grapsus grapsus"
+     }
+    },
+    "models_run": [
+     "grok-4",
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "disabled",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "disabled",
+    "verify_succeeded": false,
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "disabled",
+    "waited_out": false
+   },
+   "notable_note": "",
+   "photo_quality": "good",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n"
+  },
+  "model_calls": 2
+ },
+ "paired_one_model_timeout": {
+  "body": {
+   "candidates": [
+    {
+     "common_name": "Sally Lightfoot Crab",
+     "confidence": "medium",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "high",
+       "model": "grok-4",
+       "rank": 1
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Grapsus grapsus",
+     "trait": "dark speckled carapace, red legs"
+    },
+    {
+     "common_name": "Pacific Mottled Shore Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4",
+       "rank": 2
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Pachygrapsus socius",
+     "trait": "duller mottled shore crab"
+    },
+    {
+     "common_name": "Lumpy Claw Crab",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4",
+       "rank": 3
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Eriphia squamata",
+     "trait": "heavier lumpy claws"
+    }
+   ],
+   "certainty": "likely",
+   "discovery": null,
+   "meta": {
+    "agreement": false,
+    "answer_final": {
+     "certainty": "likely",
+     "name": "Grapsus grapsus"
+    },
+    "attempts": [
+     {
+      "model": "grok-4",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     },
+     {
+      "error": "timeout",
+      "model": "grok-4.7",
+      "ok": false,
+      "timing": {
+       "completion_tokens": null,
+       "error": "timeout",
+       "headers_arrived": false,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": null,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": false,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     },
+     {
+      "completion_tokens": null,
+      "error": "timeout",
+      "headers_arrived": false,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": null,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": false,
+      "role": "identify"
+     }
+    ],
+    "discovery_checked": false,
+    "evidence": [
+     "photo_good"
+    ],
+    "external_calls": 2,
+    "fallback_used": false,
+    "features": {
+     "ff28a_color_check": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "clash_card_only": false,
+      "clash_with_common_name": false,
+      "enabled": false,
+      "fired": false,
+      "reason": "no_clash"
+     },
+     "first_guess": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "inland_off_list": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "eligible": false,
+      "enabled": false,
+      "fired": false,
+      "focus_off_list": false,
+      "range_extension": false,
+      "reason": "disabled"
+     },
+     "lookalike": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "chosen": "",
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "not_in_region": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus",
+       "note": false
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "gps_in_region": null,
+      "reason": "disabled",
+      "records_in_radius": null,
+      "worms_brackish": null,
+      "worms_freshwater": null,
+      "worms_marine": null,
+      "worms_terrestrial": null
+     },
+     "unsure_promote": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "decision_ref": "meta.ff28_decision",
+      "enabled": false,
+      "fired": false,
+      "path": "",
+      "reason": "disabled"
+     },
+     "verify_accept_likely": {
+      "after": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "before": {
+       "certainty": "likely",
+       "name": "Grapsus grapsus"
+      },
+      "changed": false,
+      "enabled": true,
+      "fired": false,
+      "reason": "not_verified"
+     }
+    },
+    "final_source": "grok-4",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "inland_off_list": false,
+    "list_source": "inaturalist",
+    "model": "grok-4",
+    "model_candidates": {
+     "grok-4": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Grapsus grapsus"
+       },
+       {
+        "confidence": "low",
+        "rank": 2,
+        "scientific_name": "Pachygrapsus socius"
+       },
+       {
+        "confidence": "low",
+        "rank": 3,
+        "scientific_name": "Eriphia squamata"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n",
+      "system_fingerprint": "",
+      "top": "Grapsus grapsus"
+     },
+     "grok-4.7": {
+      "candidates": [],
+      "error": "timeout",
+      "ok": false,
+      "reply": "",
+      "system_fingerprint": "",
+      "top": ""
+     }
+    },
+    "models_run": [
+     "grok-4",
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "disabled",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "disabled",
+    "verify_succeeded": false,
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "disabled",
+    "waited_out": false
+   },
+   "notable_note": "",
+   "photo_quality": "good",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\nScientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\nConfidence: medium\nNotes: A shore crab.\nCandidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\nCandidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\nCandidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n"
+  },
+  "model_calls": 2
+ },
+ "paired_verified_confident": {
+  "body": {
+   "candidates": [
+    {
+     "common_name": "Yellowtail tang",
+     "confidence": "high",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "high",
+       "model": "grok-4",
+       "rank": 1
+      },
+      {
+       "confidence": "high",
+       "model": "grok-4.7",
+       "rank": 1
+      }
+     ],
+     "reference_photo": {
+      "attribution": "Riley Example",
+      "license": "CC BY",
+      "source_url": "https://www.inaturalist.org/photos/4",
+      "url": "https://inaturalist-open-data.s3.amazonaws.com/photos/4/medium.jpg"
+     },
+     "scientific_name": "Zebrasoma xanthurum",
+     "trait": "yellow tail"
+    }
+   ],
+   "certainty": "confident",
+   "discovery": null,
+   "meta": {
+    "agreement": true,
+    "answer_final": {
+     "certainty": "confident",
+     "name": "Zebrasoma xanthurum"
+    },
+    "attempts": [
+     {
+      "model": "grok-4",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     },
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     },
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     },
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "verify"
+     }
+    ],
+    "discovery_checked": true,
+    "evidence": [
+     "photo_good",
+     "verification_used",
+     "range_rule=no research-grade iNaturalist records of the species within 100 km",
+     "records_in_radius=4"
+    ],
+    "external_calls": 20,
+    "fallback_used": false,
+    "features": {
+     "ff28a_color_check": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "clash_card_only": false,
+      "clash_with_common_name": false,
+      "enabled": false,
+      "fired": false,
+      "reason": "no_clash"
+     },
+     "first_guess": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "inland_off_list": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "eligible": false,
+      "enabled": false,
+      "fired": false,
+      "focus_off_list": false,
+      "range_extension": false,
+      "reason": "disabled"
+     },
+     "lookalike": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "chosen": "",
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "not_in_region": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum",
+       "note": false
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum",
+       "note": false
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "gps_in_region": null,
+      "reason": "disabled",
+      "records_in_radius": null,
+      "worms_brackish": null,
+      "worms_freshwater": null,
+      "worms_marine": null,
+      "worms_terrestrial": null
+     },
+     "unsure_promote": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "decision_ref": "meta.ff28_decision",
+      "enabled": false,
+      "fired": false,
+      "path": "",
+      "reason": "disabled"
+     },
+     "verify_accept_likely": {
+      "after": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "before": {
+       "certainty": "confident",
+       "name": "Zebrasoma xanthurum"
+      },
+      "changed": false,
+      "enabled": true,
+      "fired": false,
+      "reason": "strict_pass"
+     }
+    },
+    "final_source": "both",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "inland_off_list": false,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Zebrasoma xanthurum"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\nConfidence: high\nNotes: A surgeonfish.\n",
+      "system_fingerprint": "",
+      "top": "Zebrasoma xanthurum"
+     },
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "high",
+        "rank": 1,
+        "scientific_name": "Zebrasoma xanthurum"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\nConfidence: high\nNotes: A surgeonfish.\n",
+      "system_fingerprint": "",
+      "top": "Zebrasoma xanthurum"
+     }
+    },
+    "models_run": [
+     "grok-4",
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": true,
+    "verify_certainty": "confident",
+    "verify_decision": "Zebrasoma xanthurum",
+    "verify_pass_rate": 1.0,
+    "verify_pass_reason": "",
+    "verify_pass_via": "confident",
+    "verify_reply": "Decision: Zebrasoma xanthurum\nCertainty: confident\nTrait: yellow tail\n",
+    "verify_skipped": "",
+    "verify_succeeded": true,
+    "verify_success_rate": 1.0,
+    "verify_trait": "yellow tail",
+    "verify_used": true,
+    "verify_why": "not_run",
+    "waited_out": false
+   },
+   "notable_note": "",
+   "photo_quality": "good",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": "Common name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\nGroup: \nAlternative group considered: none\nConfidence: high\nNotes: A surgeonfish."
+  },
+  "model_calls": 3
+ },
+ "unsure_low": {
+  "body": {
+   "candidates": [
+    {
+     "common_name": "Cortez Rainbow Wrasse",
+     "confidence": "low",
+     "off_list": false,
+     "proposed_by": [
+      {
+       "confidence": "low",
+       "model": "grok-4.7",
+       "rank": 1
+      }
+     ],
+     "reference_photo": null,
+     "scientific_name": "Thalassoma lucasanum",
+     "trait": "blurred stripes"
+    }
+   ],
+   "certainty": "unsure",
+   "discovery": null,
+   "meta": {
+    "agreement": false,
+    "answer_final": {
+     "certainty": "unsure",
+     "name": "Thalassoma lucasanum"
+    },
+    "attempts": [
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     },
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "offlist_followup"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     },
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "offlist_followup"
+     }
+    ],
+    "discovery_checked": false,
+    "evidence": [
+     "photo_good"
+    ],
+    "external_calls": 4,
+    "fallback_used": false,
+    "features": {
+     "ff28a_color_check": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "clash_card_only": false,
+      "clash_with_common_name": false,
+      "enabled": false,
+      "fired": false,
+      "reason": "no_clash"
+     },
+     "first_guess": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "inland_off_list": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "eligible": false,
+      "enabled": false,
+      "fired": false,
+      "focus_off_list": false,
+      "range_extension": false,
+      "reason": "disabled"
+     },
+     "lookalike": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "chosen": "",
+      "enabled": false,
+      "fired": false,
+      "outcome": "",
+      "reason": "disabled"
+     },
+     "not_in_region": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum",
+       "note": false
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum",
+       "note": false
+      },
+      "changed": false,
+      "enabled": false,
+      "fired": false,
+      "gps_in_region": null,
+      "reason": "disabled",
+      "records_in_radius": null,
+      "worms_brackish": null,
+      "worms_freshwater": null,
+      "worms_marine": null,
+      "worms_terrestrial": null
+     },
+     "unsure_promote": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "decision_ref": "meta.ff28_decision",
+      "enabled": false,
+      "fired": false,
+      "path": "",
+      "reason": "disabled"
+     },
+     "verify_accept_likely": {
+      "after": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "before": {
+       "certainty": "unsure",
+       "name": "Thalassoma lucasanum"
+      },
+      "changed": false,
+      "enabled": true,
+      "fired": false,
+      "reason": "not_verified"
+     }
+    },
+    "final_source": "grok-4.7",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "inland_off_list": false,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [
+       {
+        "confidence": "low",
+        "rank": 1,
+        "scientific_name": "Thalassoma lucasanum"
+       }
+      ],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: good\nCommon name: Some wrasse\nScientific name: Thalassoma lucasanum\nConfidence: low\nCandidate 1: Thalassoma lucasanum | Cortez Rainbow Wrasse | low | blurred stripes\n",
+      "system_fingerprint": "",
+      "top": "Thalassoma lucasanum"
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "off_list_kept": 0,
+    "off_list_proposed": 0,
+    "photo_quality": "good",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "disabled",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "disabled",
+    "verify_succeeded": false,
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "disabled",
+    "waited_out": false
+   },
+   "notable_note": "",
+   "photo_quality": "good",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": "Photo quality: good\nCommon name: Cortez Rainbow Wrasse\nScientific name: Thalassoma lucasanum\nConfidence: low\nCandidate 1: Thalassoma lucasanum | Cortez Rainbow Wrasse | low | blurred stripes\n"
+  },
+  "model_calls": 2
+ },
+ "unusable": {
+  "body": {
+   "candidates": [],
+   "certainty": "unsure",
+   "discovery": null,
+   "message": "Can't identify from this photo.",
+   "meta": {
+    "agreement": false,
+    "attempts": [
+     {
+      "model": "grok-4.7",
+      "ok": true,
+      "timing": {
+       "completion_tokens": 30,
+       "headers_arrived": true,
+       "http_tries": 1,
+       "image_b64_len": 424,
+       "image_px": "80x60",
+       "jpeg_bytes_sent": 316,
+       "model": "grok-4.7",
+       "prompt_tokens": 4321,
+       "reasoning_tokens": null,
+       "request_id": null,
+       "response_bytes_arrived": true,
+       "role": "identify"
+      }
+     }
+    ],
+    "call_timing": [
+     {
+      "completion_tokens": 30,
+      "headers_arrived": true,
+      "http_tries": 1,
+      "image_b64_len": 424,
+      "image_px": "80x60",
+      "jpeg_bytes_sent": 316,
+      "model": "grok-4.7",
+      "prompt_tokens": 4321,
+      "reasoning_tokens": null,
+      "request_id": null,
+      "response_bytes_arrived": true,
+      "role": "identify"
+     }
+    ],
+    "evidence": [
+     "photo_invalid"
+    ],
+    "external_calls": 1,
+    "fallback_used": false,
+    "final_source": "",
+    "flags": {
+     "DISCOVERY": true,
+     "EVAL_OVERRIDE": false,
+     "FIRST_GUESS": false,
+     "FIRST_GUESS_MODEL": "grok-4.7",
+     "INSTRUMENT": true,
+     "LAND_NOT_MARINE": false,
+     "LONG_WAIT": false,
+     "LOOKALIKE_MODEL": "grok-4.7",
+     "LOOKALIKE_PASS": false,
+     "MODEL_CACHE": false,
+     "NOT_IN_REGION": false,
+     "RANGE_KM": 100,
+     "RANGE_MAX": 0,
+     "SCOPE": "marine",
+     "SKIP_OFFLIST_FOLLOWUP": false,
+     "TIMEOUT_UNSURE": false,
+     "TRAIT_HINTS": false,
+     "UNSURE_PROMOTE": false,
+     "VERIFY": true,
+     "VERIFY_ACCEPT_LIKELY": true,
+     "XAI_MODELS": "grok-4,grok-4.7",
+     "XAI_SEED": 0,
+     "XAI_TEMPERATURE": 0
+    },
+    "image_px": "80x60",
+    "inat_throttled": 0,
+    "list_source": "inaturalist",
+    "model": "grok-4.7",
+    "model_candidates": {
+     "grok-4.7": {
+      "candidates": [],
+      "error": "",
+      "ok": true,
+      "reply": "Photo quality: invalid\nPhoto issue: blank frame, no animal\nCommon name: none\nScientific name: none\nConfidence: low\n",
+      "system_fingerprint": "",
+      "top": ""
+     }
+    },
+    "models_run": [
+     "grok-4.7"
+    ],
+    "photo_quality": "invalid",
+    "prompt_tokens": 4321,
+    "prompt_tokens_source": "usage",
+    "range_km": 100,
+    "range_max": 0,
+    "range_rule": "no research-grade iNaturalist records of the species within 100 km",
+    "species_available": 612,
+    "species_list_mode": "short",
+    "species_sent": 91,
+    "species_truncated": false,
+    "system_fingerprint": "",
+    "verify_attempted": false,
+    "verify_certainty": "",
+    "verify_decision": "",
+    "verify_pass_rate": 0,
+    "verify_pass_reason": "photo_unusable",
+    "verify_pass_via": "",
+    "verify_reply": "",
+    "verify_skipped": "photo_unusable",
+    "verify_success_rate": 0.0,
+    "verify_trait": "",
+    "verify_used": false,
+    "verify_why": "",
+    "waited_out": false
+   },
+   "photo_issue": "blank frame, no animal",
+   "photo_quality": "invalid",
+   "region_label": "Sea of Cortez / La Paz",
+   "result_text": ""
+  },
+  "model_calls": 1
+ }
+}

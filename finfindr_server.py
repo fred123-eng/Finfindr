@@ -6418,6 +6418,198 @@ def trait_hints_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+AGREEMENT_CHECK_FLAG = "FINFINDR_AGREEMENT_CHECK"
+# Seconds kept free on the job wall after the second call, for the rest of the pipeline.
+AGREEMENT_RESERVE_S = 20.0
+# True inside the second (agreement) call's threads only. Read by tests; no behavior depends on it.
+_AGREEMENT_ECHO = contextvars.ContextVar("finfindr_agreement_echo", default=False)
+
+
+def agreement_check_enabled():
+    """FINFINDR_AGREEMENT_CHECK=1 turns on the FF-52 agreement check. Default OFF.
+
+    This is a design change (attempted change, not measured). When on:
+      * a second identify call (same prompt, same image, same model as the shown answer's
+        reply, model cache bypassed) runs IN PARALLEL with the normal call;
+      * a 'confident' or 'likely' answer is kept only when the second call's top scientific
+        name matches the shown top name; otherwise certainty becomes 'unsure' and both names
+        are listed. A second call that fails or does not finish in time also gives 'unsure';
+      * same-family trim: 'confident' is lowered to 'likely' when a listed alternative shares
+        the top name's genus or regional-list group, or its group cannot be resolved offline.
+    It never raises certainty and never changes which name is shown first. When off, nothing
+    runs and the response is byte-identical. An authorised eval request may set it for one
+    request through the eval flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(AGREEMENT_CHECK_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(AGREEMENT_CHECK_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def agreement_echo_model(models):
+    """The model whose reply is normally the narrative (the first non grok-4 model), else the first."""
+    for name in models or []:
+        if name != "grok-4":
+            return name
+    return (models or [""])[0]
+
+
+def start_agreement_echo(jpeg_bytes, prompt, models, api_key, request_started):
+    """Start the second identify call now, in parallel with the normal call(s)."""
+    model = agreement_echo_model(models)
+    timeout = model_call_timeout()
+    started = time.monotonic()
+    deadline = min(started + timeout + 1.0, request_started + job_wall_seconds() - AGREEMENT_RESERVE_S)
+    call_timeout = max(1.0, min(timeout, deadline - started))
+    handle = {"model": model, "started": started, "deadline": deadline, "result": None, "thread": None}
+
+    def run():
+        _AGREEMENT_ECHO.set(True)
+        # Never cached: a cached reply would agree with itself by construction.
+        handle["result"] = _call_vision_model(jpeg_bytes, prompt, model, call_timeout, api_key, use_cache=False)
+
+    handle["thread"] = _start_thread(run, "finfindr-agreement")
+    return handle
+
+
+def collect_agreement_echo(handle):
+    """Wait for the second call, no later than its deadline. Never raises."""
+    thread = handle.get("thread")
+    wait = handle["deadline"] - time.monotonic()
+    if thread is not None and wait > 0:
+        thread.join(wait)
+    elapsed = int(round((time.monotonic() - handle["started"]) * 1000))
+    echo = {"model": handle.get("model") or "", "ok": False, "error": "", "ms": elapsed,
+            "top": "", "common": "", "confidence": ""}
+    if thread is None or thread.is_alive():
+        echo["error"] = "timeout"
+        return echo
+    result = handle.get("result") or {"ok": False, "error": "failed", "ms": elapsed}
+    echo["ms"] = int(result.get("ms") or elapsed)
+    if not result.get("ok"):
+        echo["error"] = result.get("error") or "failed"
+        return echo
+    text = _result_lines(_extract_text(result.get("data") or {}) or "")
+    # Same scientific-name normalization apply_standard_names applies (exact_scientific_name);
+    # its common-name lookup is skipped so the second call adds no iNaturalist request.
+    candidates = parse_model_candidates(text)
+    echo["ok"] = True
+    if candidates:
+        echo["top"] = exact_scientific_name(candidates[0].get("scientific_name") or "") or ""
+        echo["common"] = candidates[0].get("common_name") or ""
+        echo["confidence"] = candidates[0].get("confidence") or "medium"
+    return echo
+
+
+def _agreement_family_key(scientific, species):
+    """(genus, regional-list group label). The app has no family data offline; this is the proxy."""
+    name = exact_scientific_name(scientific or "") or (scientific or "").strip()
+    genus = name.split()[0].lower() if name else ""
+    group = ""
+    for item in species or []:
+        if isinstance(item, dict) and (item.get("scientific") or "").strip().lower() == name.lower():
+            group = (item.get("group") or "").strip().lower()
+            break
+    return genus, group
+
+
+def same_family_alternative(shown, species):
+    """First listed alternative treated as same-family with the top name, and why. Offline only.
+
+    Same genus, or the same regional-list group label (for example 'Crustaceans'), or either
+    group unknown (not on the list, or a full list with no group labels) counts as same-family.
+    """
+    if not shown or len(shown) < 2:
+        return None, ""
+    top_genus, top_group = _agreement_family_key(shown[0].get("scientific_name"), species)
+    for alt in shown[1:]:
+        genus, group = _agreement_family_key(alt.get("scientific_name"), species)
+        if genus and genus == top_genus:
+            return alt.get("scientific_name") or "", "same_genus"
+        if not top_group or not group:
+            return alt.get("scientific_name") or "", "group_unresolved"
+        if group == top_group:
+            return alt.get("scientific_name") or "", "same_list_group"
+    return None, ""
+
+
+def _demote_high(shown):
+    for item in shown or []:
+        if item.get("confidence") == "high":
+            item["confidence"] = "medium"
+
+
+def agreement_skip_meta(handle, reason):
+    """Meta for a gate that returns before certainty (the second call's answer is not used)."""
+    return {"enabled": True, "model": (handle or {}).get("model") or "", "outcome": "not_applied_" + reason}
+
+
+def apply_agreement_check(echo, shown, certainty, species, no_match):
+    """Returns (shown, certainty, decision). Never raises certainty or reorders the shown names."""
+    top = (shown[0].get("scientific_name") or "") if shown else ""
+    decision = {
+        "enabled": True,
+        "model": echo.get("model") or "",
+        "echo_ok": bool(echo.get("ok")),
+        "echo_error": echo.get("error") or "",
+        "echo_ms": int(echo.get("ms") or 0),
+        "echo_top": echo.get("top") or "",
+        "shown_top": top,
+        "agree": bool(echo.get("ok") and scientific_names_agree(echo.get("top"), top)) if top else False,
+        "outcome": "",
+        "certainty_before": certainty,
+        "certainty_after": certainty,
+        "trim": {"fired": False, "alternative": "", "via": ""},
+    }
+    if no_match or not shown:
+        decision["outcome"] = "not_applied_no_answer"
+        return shown, certainty, decision
+    if certainty not in ("confident", "likely"):
+        decision["outcome"] = "not_applied_unsure"
+        return shown, certainty, decision
+    if not echo.get("ok"):
+        decision["outcome"] = "echo_timeout" if echo.get("error") == "timeout" else "echo_failed"
+        certainty = "unsure"
+        _demote_high(shown)
+    elif decision["agree"]:
+        decision["outcome"] = "agree"
+    else:
+        decision["outcome"] = "disagree"
+        certainty = "unsure"
+        _demote_high(shown)
+        other = echo.get("top") or ""
+        listed = {(item.get("scientific_name") or "").lower() for item in shown}
+        if other and other.lower() not in listed:
+            confidence = echo.get("confidence") or "medium"
+            if confidence == "high":
+                confidence = "medium"
+            shown = list(shown)
+            shown.insert(1, {
+                "scientific_name": other,
+                "common_name": _listed_common_name(other, species) or echo.get("common") or "",
+                "confidence": confidence,
+                "trait": "",
+                "off_list": not species_on_list(other, species),
+                "reference_photo": None,
+                "proposed_by": [{"model": decision["model"], "rank": 1, "confidence": confidence, "agreement_call": True}],
+            })
+            shown = shown[:5]
+    if certainty == "confident":
+        alt, via = same_family_alternative(shown, species)
+        if alt:
+            certainty = "likely"
+            _demote_high(shown)
+            decision["trim"] = {"fired": True, "alternative": alt, "via": via}
+    decision["certainty_after"] = certainty
+    app.logger.info(
+        "agreement_check outcome=%s model=%s shown_top=%s echo_top=%s echo_ms=%s before=%s after=%s trim=%s",
+        decision["outcome"], decision["model"], top, decision["echo_top"], decision["echo_ms"],
+        decision["certainty_before"], certainty, decision["trim"]["via"] or "none",
+    )
+    return shown, certainty, decision
+
+
 def _should_run_offlist_followup(candidates, verification, verify_skipped, request_started):
     """True when the extra off-list follow-up call should be made.
 
@@ -6658,7 +6850,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6788,6 +6980,9 @@ def flags_snapshot():
             "TRAIT_HINTS": trait_hints_enabled(),
             "LONG_WAIT": long_wait_enabled(),
         }
+        if agreement_check_enabled():
+            # FF-52: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["AGREEMENT_CHECK"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -7515,6 +7710,10 @@ def _identify_with_nature(
 
         _start_thread(warm, "finfindr-early-refs")
 
+    ag_handle = None
+    if agreement_check_enabled() and not nature_off:
+        # FF-52: the second call starts first and runs alongside the normal call(s).
+        ag_handle = start_agreement_echo(jpeg_bytes, prompt, models, xai_key, request_started)
     result = _run_paired_models(
         jpeg_bytes, prompt, models, xai_key, request_started,
         use_cache=use_cache,
@@ -7570,6 +7769,8 @@ def _identify_with_nature(
         )
         if skipped == "timeout_unsure":
             meta["timeout_unsure"] = True
+        if ag_handle is not None:
+            meta["agreement_check"] = agreement_skip_meta(ag_handle, "model_failed")
         apply_verify_rates(meta, False, False, 0, 0, meta["verify_skipped"])
         _apply_model_bundle(meta, result)
         meta = stamp_meta(meta, request_started)
@@ -7612,6 +7813,8 @@ def _identify_with_nature(
         meta["range_max"] = range_record_limit()
         meta["range_rule"] = range_rule_text()
         apply_verify_rates(meta, False, False, 0, 0, "photo_unusable")
+        if ag_handle is not None:
+            meta["agreement_check"] = agreement_skip_meta(ag_handle, "photo_unusable")
         _apply_model_bundle(meta, result, final_source_for(parsed_candidates[0] if parsed_candidates else None))
         meta = stamp_meta(meta, request_started)
         if fg_decision is not None:
@@ -7663,6 +7866,8 @@ def _identify_with_nature(
                 "via": "terrestrial_phrase",
                 "phrase": no_name_phrase,
             }
+        if ag_handle is not None:
+            meta["agreement_check"] = agreement_skip_meta(ag_handle, "not_marine")
         _apply_model_bundle(meta, result, final_source_for(candidates[0] if candidates else None))
         meta = stamp_meta(meta, request_started)
         if fg_decision is not None:
@@ -8169,6 +8374,18 @@ def _identify_with_nature(
         for item in shown:
             if item.get("confidence") == "high":
                 item["confidence"] = "medium"
+    if ag_handle is not None:
+        # FF-52: after every existing cap; never raises certainty or reorders the shown names.
+        ag_echo = collect_agreement_echo(ag_handle)
+        attempts.append(_attempt_record(
+            ag_echo["model"], ag_echo["ms"], ag_echo["ok"], None if ag_echo["ok"] else ag_echo["error"],
+        ))
+        meta["attempts"] = attempts
+        shown, certainty, ag_decision = apply_agreement_check(
+            ag_echo, shown, certainty, species,
+            bool(no_match or (discovery and discovery.get("type") == "no_match")),
+        )
+        meta["agreement_check"] = ag_decision
     if no_match or (discovery and discovery.get("type") == "no_match"):
         text = _no_match_result_text(discovery)
         certainty = "unsure"

@@ -6153,7 +6153,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -7003,3 +7003,469 @@ class LongWaitTests(unittest.TestCase):
         self.assertEqual(finfindr_server._job_wall_for({"flags": {"FINFINDR_LONG_WAIT": True}, "job_id": ""}), 300.0)
         self.assertEqual(finfindr_server._job_wall_for(None), 240.0)
         self.assertEqual(finfindr_server._job_wall_for({"flags": {"FINFINDR_SKIP_OFFLIST_FOLLOWUP": True}, "job_id": ""}), 240.0)
+
+
+# --- FF-52 (attempted change): agreement check behind FINFINDR_AGREEMENT_CHECK (default OFF) ---
+FF52_VOLATILE_KEYS = {"commit", "job_id"}
+FF52_GOLDEN = Path(__file__).resolve().parent / "testdata" / "ff52_flag_off_golden.json"
+FF52_GRAPSUS = (
+    "Photo quality: good\nPhoto issue: none\nCommon name: Sally Lightfoot Crab\n"
+    "Scientific name: Grapsus grapsus\nGroup: crustacean (shore crab)\nAlternative group considered: none\n"
+    "Confidence: medium\nNotes: A shore crab.\n"
+    "Candidate 1: Grapsus grapsus | Sally Lightfoot Crab | high | dark speckled carapace, red legs\n"
+    "Candidate 2: Pachygrapsus socius | Pacific Mottled Shore Crab | low | duller mottled shore crab\n"
+    "Candidate 3: Eriphia squamata | Lumpy Claw Crab | low | heavier lumpy claws\n"
+)
+FF52_ERIPHIA = (
+    "Photo quality: good\nPhoto issue: none\nCommon name: Lumpy Claw Crab\n"
+    "Scientific name: Eriphia squamata\nGroup: crustacean\nAlternative group considered: none\n"
+    "Confidence: high\nNotes: A crab.\n"
+    "Candidate 1: Eriphia squamata | Lumpy Claw Crab | high | lumpy claws\n"
+    "Candidate 2: Grapsus grapsus | Sally Lightfoot Crab | low | red legs\n"
+)
+FF52_LOW = (
+    "Photo quality: good\nCommon name: Some wrasse\nScientific name: Thalassoma lucasanum\n"
+    "Confidence: low\nCandidate 1: Thalassoma lucasanum | Cortez Rainbow Wrasse | low | blurred stripes\n"
+)
+FF52_POOR_DOG = (
+    "Photo quality: poor\nPhoto issue: tiny and distant\nCommon name: Domestic dog\n"
+    "Scientific name: Canis lupus familiaris\nConfidence: low\n"
+    "Candidate 1: Canis lupus familiaris | Domestic dog | low | dark quadruped\n"
+)
+FF52_GOOD_DOG = (
+    "Photo quality: good\nPhoto issue: none\nCommon name: Domestic dog\n"
+    "Scientific name: Canis familiaris\nConfidence: high\n"
+    "Candidate 1: Canis familiaris | Domestic dog | high | a dog on grass\n"
+)
+FF52_UNUSABLE = (
+    "Photo quality: invalid\nPhoto issue: blank frame, no animal\nCommon name: none\n"
+    "Scientific name: none\nConfidence: low\n"
+)
+FF52_TANG = (
+    "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\n"
+    "Confidence: high\nNotes: A surgeonfish.\n"
+)
+FF52_TANG_WITH_SAME_GENUS = (
+    "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\n"
+    "Confidence: high\nNotes: A surgeonfish.\n"
+    "Candidate 1: Zebrasoma xanthurum | Yellowtail tang | high | yellow tail\n"
+    "Candidate 2: Zebrasoma flavescens | Yellow tang | low | all yellow body\n"
+)
+FF52_TANG_VERIFY = "Decision: Zebrasoma xanthurum\nCertainty: confident\nTrait: yellow tail\n"
+
+
+def ff52_normalize(value):
+    """Drop timing and build-id values so two runs of the same code compare equal.
+
+    FF-50 adds meta.call_timing (and per-attempt timing). Parallel paired-model
+    runs can record those entries in either order, so call_timing is sorted by
+    (role, model). The original 9145498a golden had no call_timing field.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in FF52_VOLATILE_KEYS or key == "ms" or key.endswith("_ms") or key.endswith("_s"):
+                continue
+            norm = ff52_normalize(item)
+            if key == "call_timing" and isinstance(norm, list):
+                norm = sorted(
+                    norm,
+                    key=lambda rec: (str((rec or {}).get("role") or ""), str((rec or {}).get("model") or "")),
+                )
+            out[key] = norm
+        return out
+    if isinstance(value, list):
+        return [ff52_normalize(item) for item in value]
+    return value
+
+
+def ff52_flag_off_scenarios(tc):
+    """Flag-off bodies over the main paths. Also run against the base tree to build the golden file."""
+    out = {}
+    base = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+    def run(name, text, fields, env=None, prep=None):
+        for key, val in (env or {}).items():
+            os.environ[key] = val
+        try:
+            tc.captured.pop("calls", None)
+            tc.captured["model_text"] = text
+            if prep:
+                prep()
+            body = tc.post_photo(**fields).get_json()
+            out[name] = {"body": ff52_normalize(body), "model_calls": len(tc.captured.get("calls") or [])}
+        finally:
+            for key in (env or {}):
+                os.environ.pop(key, None)
+            tc.fail_timeout.clear()
+            tc.inat_handler = None
+            tc.captured.pop("verify_text", None)
+
+    run("likely_crab", FF52_GRAPSUS, base)
+    run("unsure_low", FF52_LOW, base)
+    run("land_dog_on", FF52_GOOD_DOG, base, env={"FINFINDR_LAND_NOT_MARINE": "1"})
+    run("land_poor_dog_on", FF52_POOR_DOG, base, env={"FINFINDR_LAND_NOT_MARINE": "1"})
+    run("unusable", FF52_UNUSABLE, base)
+    run("model_timeout", FF52_GRAPSUS, base, prep=lambda: tc.fail_timeout.add("grok-4.7"))
+    paired = {key: val for key, val in base.items() if key != "model"}
+    run("paired_one_model_timeout", FF52_GRAPSUS, paired, prep=lambda: tc.fail_timeout.add("grok-4.7"))
+    run("paired_likely", FF52_GRAPSUS, paired)
+
+    def verified():
+        tc.inat_handler = tc._taxon_photos
+        tc.captured["verify_text"] = FF52_TANG_VERIFY
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+
+    run("paired_verified_confident", FF52_TANG, {"lat": "24.2", "lng": "-110.3"}, prep=verified)
+    return out
+
+
+class AgreementCheckTests(unittest.TestCase):
+    """FF-52. A second same-input call, run in parallel, gates 'confident'/'likely'. No live calls."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+    BASE = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+    def tearDown(self):
+        for name in ("FINFINDR_AGREEMENT_CHECK", "FINFINDR_LAND_NOT_MARINE", "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN"):
+            os.environ.pop(name, None)
+        IdentifyTests.tearDown(self)
+
+    def fake_post(self, url, json=None, **kwargs):
+        echo_var = getattr(finfindr_server, "_AGREEMENT_ECHO", None)
+        is_echo = bool(echo_var is not None and echo_var.get())
+        with self._calls_lock:
+            self.captured.setdefault("all_posts", []).append({
+                "echo": is_echo, "json": json, "start": time.monotonic(), "model": (json or {}).get("model"),
+            })
+        if is_echo:
+            mode = self.captured.get("echo_mode")
+            if mode == "timeout":
+                raise requests.Timeout("echo slow")
+            if mode == "error":
+                return FakeResponse({"error": "upstream"}, status=503)
+            if self.captured.get("echo_delay"):
+                time.sleep(self.captured["echo_delay"])
+            if self.captured.get("echo_text") is not None:
+                return FakeResponse({
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": self.captured["echo_text"]}]}],
+                    "usage": {"input_tokens": 4321, "output_tokens": 30, "total_tokens": 4351},
+                })
+        return IdentifyTests.fake_post(self, url, json=json, **kwargs)
+
+    def _on(self):
+        os.environ["FINFINDR_AGREEMENT_CHECK"] = "1"
+
+    def _echo_posts(self):
+        return [item for item in self.captured.get("all_posts") or [] if item["echo"]]
+
+    def _main_posts(self):
+        return [item for item in self.captured.get("all_posts") or [] if not item["echo"]]
+
+    def _verified(self):
+        self.inat_handler = self._taxon_photos
+        self.captured["verify_text"] = FF52_TANG_VERIFY
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+
+    # --- flag plumbing ---------------------------------------------------------------------
+
+    def test_ff52_flag_is_off_by_default_and_allowed_in_the_eval_header(self):
+        os.environ.pop("FINFINDR_AGREEMENT_CHECK", None)
+        self.assertFalse(finfindr_server.agreement_check_enabled())
+        self.assertNotIn("AGREEMENT_CHECK", finfindr_server.flags_snapshot())
+        self.assertIn("AGREEMENT_CHECK", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("AGREEMENT_CHECK=1,LAND_NOT_MARINE=1")
+        self.assertEqual(error, "")
+        self.assertEqual(flags, {"FINFINDR_AGREEMENT_CHECK": True, "FINFINDR_LAND_NOT_MARINE": True})
+        self._on()
+        self.assertTrue(finfindr_server.agreement_check_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["AGREEMENT_CHECK"], True)
+
+    def test_ff52_flag_off_makes_no_second_call_and_adds_no_meta(self):
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "likely")
+        self.assertEqual(len(self._echo_posts()), 0)
+        self.assertEqual(len(self._main_posts()), 1)
+        self.assertNotIn("agreement_check", body["meta"])
+        self.assertNotIn("AGREEMENT_CHECK", body["meta"]["flags"])
+        self.assertFalse(any(t.name == "finfindr-agreement" for t in threading.enumerate()))
+
+    def test_ff52_flag_off_bodies_are_byte_identical_to_the_base_tree(self):
+        """Golden built offline by running these same scenarios on the base tree 716da827."""
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        current = ff52_flag_off_scenarios(self)
+        self.assertEqual(set(current), set(golden))
+        for name in golden:
+            self.assertEqual(
+                json.dumps(current[name], sort_keys=True), json.dumps(golden[name], sort_keys=True), name,
+            )
+
+    def test_ff52_eval_header_turns_it_on_for_one_request_only(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN
+        self.captured["model_text"] = FF52_GRAPSUS
+        data = {"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")}
+        data.update(self.BASE)
+        on = self.client.post(
+            "/identify", data=data, content_type="multipart/form-data",
+            headers={"X-FinFindr-Eval-Token": FF34_TOKEN, "X-FinFindr-Eval-Flags": "AGREEMENT_CHECK=1"},
+        ).get_json()
+        self.assertEqual(len(self._echo_posts()), 1)
+        self.assertIs(on["meta"]["eval_override"]["flags"]["AGREEMENT_CHECK"], True)
+        self.assertEqual(on["meta"]["agreement_check"]["outcome"], "agree")
+        self.captured["all_posts"] = []
+        off = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(len(self._echo_posts()), 0)
+        self.assertNotIn("agreement_check", off["meta"])
+
+    # --- agree / disagree -------------------------------------------------------------------
+
+    def test_ff52_agree_keeps_the_answer_and_sends_the_same_input_twice(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "likely")
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Grapsus grapsus")
+        self.assertEqual(
+            [c["scientific_name"] for c in body["candidates"]],
+            ["Grapsus grapsus", "Pachygrapsus socius", "Eriphia squamata"],
+        )
+        echo, main = self._echo_posts(), self._main_posts()
+        self.assertEqual((len(echo), len(main)), (1, 1))
+        self.assertEqual(echo[0]["json"], main[0]["json"])  # same prompt, same image, same model, same params
+        decision = body["meta"]["agreement_check"]
+        self.assertEqual(decision["outcome"], "agree")
+        self.assertTrue(decision["agree"])
+        self.assertEqual(decision["echo_top"], "Grapsus grapsus")
+        self.assertEqual(decision["model"], "grok-4.7")
+        self.assertEqual(body["meta"]["attempts"][-1]["model"], "grok-4.7")
+        self.assertEqual(len(body["meta"]["attempts"]), 2)
+
+    def test_ff52_disagree_is_unsure_with_both_names_and_never_high(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["echo_text"] = (
+            "Photo quality: good\nScientific name: Percnon gibbesi\nConfidence: high\n"
+            "Candidate 1: Percnon gibbesi | Nimble Spray Crab | high | flat body\n"
+        )
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        names = [c["scientific_name"] for c in body["candidates"]]
+        self.assertEqual(names[0], "Grapsus grapsus")  # the shown name is not changed
+        self.assertEqual(names[1], "Percnon gibbesi")  # the second call's name is listed too
+        self.assertTrue(all(c["confidence"] != "high" for c in body["candidates"]))
+        self.assertIn("Confidence: medium", body["result_text"])
+        decision = body["meta"]["agreement_check"]
+        self.assertEqual(decision["outcome"], "disagree")
+        self.assertEqual((decision["certainty_before"], decision["certainty_after"]), ("likely", "unsure"))
+        self.assertTrue(body["candidates"][1]["proposed_by"][0]["agreement_call"])
+
+    def test_ff52_disagree_on_the_412697744_shape_lists_both_crabs(self):
+        """412697744: one call said Grapsus grapsus, the other Eriphia squamata."""
+        self._on()
+        self.captured["model_text"] = FF52_ERIPHIA
+        self.captured["echo_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        names = [c["scientific_name"] for c in body["candidates"]]
+        self.assertEqual(names[:2], ["Eriphia squamata", "Grapsus grapsus"])
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "disagree")
+
+    def test_ff52_disagree_beats_a_passing_reference_check(self):
+        """Never confident when the two calls disagree, even after a passing reference check."""
+        self.captured["model_text"] = FF52_TANG
+        self._verified()
+        before = self.post_photo(lat="24.2", lng="-110.3").get_json()
+        self.assertEqual(before["certainty"], "confident")
+        self._on()
+        self._verified()
+        self.captured["echo_text"] = (
+            "Photo quality: good\nScientific name: Zebrasoma flavescens\nConfidence: high\n"
+        )
+        body = self.post_photo(lat="24.2", lng="-110.3").get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertIn("Zebrasoma flavescens", [c["scientific_name"] for c in body["candidates"]])
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "disagree")
+        self.assertEqual(body["meta"]["agreement_check"]["certainty_before"], "confident")
+
+    def test_ff52_unsure_answer_is_left_alone(self):
+        self._on()
+        self.captured["model_text"] = FF52_LOW
+        self.captured["echo_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual([c["scientific_name"] for c in body["candidates"]], ["Thalassoma lucasanum"])
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "not_applied_unsure")
+
+    # --- second-call failure ----------------------------------------------------------------
+
+    def test_ff52_second_call_timeout_falls_back_to_unsure(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["echo_mode"] = "timeout"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Grapsus grapsus")
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "echo_timeout")
+        self.assertEqual(body["meta"]["attempts"][-1].get("error"), "timeout")
+        self.assertNotEqual(body.get("reason"), "timeout")  # the job itself completes
+
+    def test_ff52_second_call_error_falls_back_to_unsure(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["echo_mode"] = "error"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "echo_failed")
+
+    def test_ff52_second_call_past_its_deadline_counts_as_timeout(self):
+        stop = threading.Event()
+        worker = threading.Thread(target=stop.wait, args=(5,), name="ff52-test-sleeper", daemon=True)
+        worker.start()
+        try:
+            handle = {"model": "grok-4.7", "started": time.monotonic() - 1.0,
+                      "deadline": time.monotonic() + 0.05, "result": None, "thread": worker}
+            started = time.monotonic()
+            echo = finfindr_server.collect_agreement_echo(handle)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual((echo["ok"], echo["error"]), (False, "timeout"))
+            shown = [{"scientific_name": "Grapsus grapsus", "confidence": "high"}]
+            shown, certainty, decision = finfindr_server.apply_agreement_check(echo, shown, "likely", [], False)
+            self.assertEqual(certainty, "unsure")
+            self.assertEqual(shown[0]["confidence"], "medium")
+        finally:
+            stop.set()
+
+    def test_ff52_second_call_respects_model_timeout_and_job_wall(self):
+        os.environ["FINFINDR_JOB_WALL"] = "60"
+        try:
+            started = time.monotonic()
+            with patch.object(finfindr_server, "_start_thread") as starter:
+                handle = finfindr_server.start_agreement_echo(b"jpeg", "p", ["grok-4", "grok-4.7"], "k", started - 30.0)
+            self.assertTrue(starter.called)
+            self.assertEqual(handle["model"], "grok-4.7")
+            # 60s wall, started 30s ago, 20s reserve: about 10s left, well under the 180s model cap.
+            self.assertLess(handle["deadline"] - time.monotonic(), 10.5)
+            self.assertGreater(handle["deadline"] - time.monotonic(), 9.0)
+        finally:
+            os.environ.pop("FINFINDR_JOB_WALL", None)
+
+    # --- parallel, cache, paired models ---------------------------------------------------
+
+    def test_ff52_the_two_calls_run_in_parallel(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["delay"] = 0.8  # every model call sleeps 0.8s
+        started = time.monotonic()
+        body = self.post_photo(**self.BASE).get_json()
+        elapsed = time.monotonic() - started
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "agree")
+        echo, main = self._echo_posts()[0], self._main_posts()[0]
+        self.assertLess(abs(echo["start"] - main["start"]), 0.5)  # both started before either finished
+        self.assertLess(elapsed, 1.5)  # serial would be at least 1.6s
+
+    def test_ff52_second_call_never_uses_the_model_cache(self):
+        os.environ["FINFINDR_MODEL_CACHE"] = "1"
+        try:
+            self._on()
+            self.captured["model_text"] = FF52_GRAPSUS
+            self.post_photo(**self.BASE).get_json()
+            self.post_photo(**self.BASE).get_json()
+            self.assertEqual(len(self._echo_posts()), 2)  # the second call went out both times
+            self.assertEqual(len(self._main_posts()), 1)  # the normal call was cached the second time
+        finally:
+            os.environ["FINFINDR_MODEL_CACHE"] = "0"
+
+    def test_ff52_paired_models_repeat_the_narrative_model(self):
+        self._on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(region="sea-of-cortez", verify="0").get_json()
+        self.assertEqual(sorted(p["model"] for p in self._main_posts()), ["grok-4", "grok-4.7"])
+        self.assertEqual([p["model"] for p in self._echo_posts()], ["grok-4.7"])
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "agree")
+
+    # --- same-family trim ---------------------------------------------------------------------
+
+    def test_ff52_trim_same_genus_alternative_caps_confident_at_likely(self):
+        self.captured["model_text"] = FF52_TANG_WITH_SAME_GENUS
+        self._verified()
+        before = self.post_photo(lat="24.2", lng="-110.3").get_json()
+        self.assertEqual(before["certainty"], "confident")
+        self._on()
+        self._verified()
+        body = self.post_photo(lat="24.2", lng="-110.3").get_json()
+        self.assertEqual(body["certainty"], "likely")
+        decision = body["meta"]["agreement_check"]
+        self.assertEqual(decision["outcome"], "agree")
+        self.assertEqual(decision["trim"], {"fired": True, "alternative": "Zebrasoma flavescens", "via": "same_genus"})
+        self.assertTrue(all(c["confidence"] != "high" for c in body["candidates"]))
+
+    def test_ff52_confident_with_no_alternative_stays_confident_when_the_calls_agree(self):
+        self._on()
+        self.captured["model_text"] = FF52_TANG
+        self._verified()
+        body = self.post_photo(lat="24.2", lng="-110.3").get_json()
+        self.assertEqual(body["certainty"], "confident")
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "agree")
+        self.assertFalse(body["meta"]["agreement_check"]["trim"]["fired"])
+
+    def test_ff52_same_family_proxy_rules(self):
+        species = [
+            {"scientific": "Grapsus grapsus", "group": "Crustaceans"},
+            {"scientific": "Eriphia squamata", "group": "Crustaceans"},
+            {"scientific": "Thalassoma lucasanum", "group": "Ray-finned fishes"},
+        ]
+        top = {"scientific_name": "Eriphia squamata"}
+        crab = {"scientific_name": "Grapsus grapsus"}
+        fish = {"scientific_name": "Thalassoma lucasanum"}
+        stranger = {"scientific_name": "Percnon gibbesi"}
+        same = finfindr_server.same_family_alternative
+        self.assertEqual(same([top, crab], species), ("Grapsus grapsus", "same_list_group"))
+        self.assertEqual(same([top, fish], species), (None, ""))
+        self.assertEqual(same([top, stranger], species), ("Percnon gibbesi", "group_unresolved"))
+        self.assertEqual(same([top, {"scientific_name": "Eriphia gonagra"}], []), ("Eriphia gonagra", "same_genus"))
+        self.assertEqual(same([top], species), (None, ""))
+        # The trim never raises: likely stays likely.
+        echo = {"model": "grok-4.7", "ok": True, "top": "Eriphia squamata", "ms": 1}
+        _, certainty, decision = finfindr_server.apply_agreement_check(echo, [dict(top), dict(crab)], "likely", species, False)
+        self.assertEqual(certainty, "likely")
+        self.assertFalse(decision["trim"]["fired"])
+        _, certainty, decision = finfindr_server.apply_agreement_check(echo, [dict(top), dict(crab)], "confident", species, False)
+        self.assertEqual(certainty, "likely")
+        self.assertEqual(decision["trim"]["via"], "same_list_group")
+
+    # --- existing rules keep their order ------------------------------------------------------
+
+    def test_ff52_land_rule_still_fires_with_the_flag_on(self):
+        self._on()
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        self.inat_handler = lambda url, params: None
+        self.captured["model_text"] = FF52_GOOD_DOG
+        self.captured["echo_text"] = FF52_GRAPSUS  # even a disagreeing second call cannot rescue a dog
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body.get("reason"), "not_marine")
+        self.assertEqual(body["meta"]["land_rule"], {"fired": True, "genus": "canis"})
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "not_applied_not_marine")
+        self.captured["model_text"] = FF52_POOR_DOG
+        poor = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(poor.get("reason"), "not_marine")
+        self.assertEqual(poor["meta"]["land_rule"]["genus"], "canis")
+
+    def test_ff52_unusable_photo_and_main_timeout_are_unchanged_with_the_flag_on(self):
+        self._on()
+        self.captured["model_text"] = FF52_UNUSABLE
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body["message"], "Can't identify from this photo.")
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "not_applied_photo_unusable")
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.fail_timeout.add("grok-4.7")
+        self.captured["echo_text"] = FF52_GRAPSUS
+        timed = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(timed.get("reason"), "timeout")
+        self.assertEqual(timed["meta"]["agreement_check"]["outcome"], "not_applied_model_failed")
