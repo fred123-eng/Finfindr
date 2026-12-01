@@ -1,0 +1,35 @@
+{
+  "parent_tree": "e4200d5a87a9150830abed228f13c6982ec2c3d7",
+  "cases": {
+    "cortez_gps": {
+      "sha256": "17f7e7d6d2e58975f0de544ac28de3dbb7e813ba93a2b26df29e11f2363f808b",
+      "chars": 6688,
+      "estimate_text_tokens": 1672,
+      "identical_to_b17365c_gold": true
+    },
+    "cortez_no_gps": {
+      "sha256": "ed9a8f6e476b161ee3a5e4eda8399a6994e66242aa67c0fc99c7a1842dc73019",
+      "chars": 6643,
+      "estimate_text_tokens": 1661,
+      "identical_to_b17365c_gold": true
+    },
+    "other_epacific_gps": {
+      "sha256": "b7a943770390a51610446cc40d5f9df0f68ed776567fd1fa49df0b941bc11ba8",
+      "chars": 6685,
+      "estimate_text_tokens": 1672,
+      "identical_to_b17365c_gold": true
+    },
+    "caribbean": {
+      "sha256": "323cbb28e3ad35b9584531d0a5ff8a61fabb11568f3819e2f32996bed466794c",
+      "chars": 3012,
+      "estimate_text_tokens": 753,
+      "identical_to_b17365c_gold": true
+    },
+    "other_no_lookalikes": {
+      "sha256": "cdaa0218a29af66e96319b1ce5019455e09273efe56c5751991d3cd146bfb3c8",
+      "chars": 3018,
+      "estimate_text_tokens": 755,
+      "identical_to_b17365c_gold": true
+    }
+  }
+}
