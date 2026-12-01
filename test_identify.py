@@ -143,6 +143,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("FINFINDR_VERIFY", None)
         os.environ.pop("FINFINDR_VERIFY_TIMEOUT", None)
         os.environ.pop("FINFINDR_VERIFY_IMAGE_PX", None)
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
         os.environ["FINFINDR_INAT_MIN_INTERVAL"] = "0"
         finfindr_server._SPECIES_CACHE.clear()
         finfindr_server._INAT_JSON_CACHE.clear()
@@ -1405,6 +1406,419 @@ class IdentifyTests(unittest.TestCase):
         self.assertGreater(fallback, 0)
         self.assertLessEqual(primary + fallback + 25, 110)
 
+    # --- FF-36 live port (attempted change): land animals NOT_MARINE, ON by default ---
+    FF36_LAND_NAMES = [
+        ("Canis lupus familiaris", "Domestic Dog"), ("Canis familiaris", "Domestic Dog"),
+        ("Marmota monax", "Woodchuck"), ("Felis catus", "Domestic Cat"),
+        ("Sceloporus occidentalis", "Western Fence Lizard"), ("Reithrodontomys megalotis", "Western Harvest Mouse"),
+        ("Cardinalis cardinalis", "Northern Cardinal"), ("Caracara cheriway", "Crested Caracara"),
+        ("Caracara plancus", "Crested Caracara"), ("Buteo jamaicensis", "Red-tailed Hawk"),
+        ("Nucifraga columbiana", "Clark's Nutcracker"), ("Mimus polyglottos", "Northern Mockingbird"),
+        ("Corvus corax", "Common Raven"), ("Tyrannus crassirostris", "Thick-billed Kingbird"),
+        ("Streptopelia decaocto", "Eurasian Collared-Dove"), ("Phalaenoptilus nuttallii", "Common Poorwill"),
+    ]
+    FF36_IN_SCOPE_NAMES = [
+        ("Ardea herodias", "Great Blue Heron"), ("Egretta thula", "Snowy Egret"),
+        ("Pelecanus occidentalis", "Brown Pelican"), ("Fregata magnificens", "Magnificent Frigatebird"),
+        ("Sula nebouxii", "Blue-footed Booby"), ("Sula leucogaster", "Brown Booby"),
+        ("Zalophus californianus", "California Sea Lion"), ("Mirounga angustirostris", "Northern Elephant Seal"),
+        ("Phoca vitulina", "Harbor Seal"), ("Enhydra lutris", "Sea Otter"), ("Ursus maritimus", "Polar Bear"),
+        ("Ocypode occidentalis", "Pacific Ghost Crab"), ("Grapsus grapsus", "Sally Lightfoot Crab"),
+        ("Thalassoma lucasanum", "Cortez Rainbow Wrasse"), ("Carassius auratus", "Goldfish"),
+        ("Micropterus salmoides", "Largemouth Bass"), ("Amblyrhynchus cristatus", "Marine Iguana"),
+    ]
+    FF36_WATER_BIRD_NAMES = [
+        ("Anas platyrhynchos", "Mallard", "Anatidae"),
+        ("Podiceps nigricollis", "Eared Grebe", "Podicipedidae"),
+        ("Pandion haliaetus", "Osprey", "Pandionidae"),
+        ("Megaceryle alcyon", "Belted Kingfisher", "Alcedinidae"),
+        ("Fulica americana", "American Coot", "Rallidae"),
+        ("Phoenicopterus ruber", "American Flamingo", "Phoenicopteridae"),
+        ("Mycteria americana", "Wood Stork", "Ciconiidae"),
+        ("Gavia immer", "Common Loon", "Gaviidae"),
+        ("Anhinga anhinga", "Anhinga", "Anhingidae"),
+        ("Nannopterum brasilianum", "Neotropic Cormorant", "Phalacrocoracidae"),
+        ("Plegadis chihi", "White-faced Ibis", "Threskiornithidae"),
+    ]
+
+    def _lookup_dead(self, url, params):
+        return None
+
+    def _post_named(self, scientific, common, trait, quality="good", issue=""):
+        issue_line = f"Photo issue: {issue}\n" if issue else ""
+        self.captured["model_text"] = (
+            f"Photo quality: {quality}\n{issue_line}"
+            f"Common name: {common}\nScientific name: {scientific}\n"
+            f"Confidence: high\nNotes: {trait}\n"
+            f"Candidate 1: {scientific} | {common} | high | {trait}\n"
+        )
+        return self.post_photo(region="sea-of-cortez", debug="1", verify="0", discovery="0").get_json()
+
+    def test_ff36_index_shows_the_not_marine_message_before_a_poor_photo_rejection(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("function showNotMarine", page)
+        self.assertIn(finfindr_server.NOT_MARINE_MESSAGE, page)
+        self.assertIn('data.reason === "not_marine"', page)
+        reason_at = page.index('data.reason === "not_marine"')
+        poor_at = page.index('data.photo_quality === "poor"')
+        self.assertLess(reason_at, poor_at)
+
+    def test_ff36_rule_is_on_by_default_and_zero_is_the_kill_switch(self):
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertTrue(finfindr_server.land_not_marine_enabled())
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+        try:
+            self.assertFalse(finfindr_server.land_not_marine_enabled())
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "false"
+        try:
+            self.assertFalse(finfindr_server.land_not_marine_enabled())
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        try:
+            self.assertTrue(finfindr_server.land_not_marine_enabled())
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.inat_handler = self._lookup_dead
+        dog = self._post_named("Canis lupus familiaris", "Domestic Dog", "a dark quadruped")
+        self.assertEqual(dog.get("reason"), "not_marine")
+        self.assertEqual(dog.get("message"), finfindr_server.NOT_MARINE_MESSAGE)
+        self.assertEqual(dog["candidates"], [])
+        self.assertEqual(dog["meta"]["land_rule"], {"fired": True, "genus": "canis"})
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+        try:
+            off = self._post_named("Canis lupus familiaris", "Domestic Dog", "a dark quadruped")
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.assertNotEqual(off.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", off["meta"])
+        self.assertEqual(off["candidates"][0]["scientific_name"], "Canis lupus familiaris")
+
+    def test_ff36_poor_photo_that_names_a_land_taxon_is_not_marine_and_a_poor_gull_photo_is_not(self):
+        """The photo gate used to stop first. Kill switch off: 'Can't identify'. On: NOT_MARINE for a land name only."""
+        self.inat_handler = self._lookup_dead
+        poor_dog = (
+            "Photo quality: poor\nPhoto issue: tiny and distant\nCommon name: Domestic dog\n"
+            "Scientific name: Canis lupus familiaris\nConfidence: low\n"
+            "Candidate 1: Canis lupus familiaris | Domestic dog | low | dark quadruped\n"
+        )
+        poor_gull = (
+            "Photo quality: poor\nPhoto issue: tiny and distant, not a marine animal from the listed groups\n"
+            "Common name: Heermann's Gull\nScientific name: Larus heermanni\nConfidence: low\n"
+            "Candidate 1: Larus heermanni | Heermann's Gull | low | dark bird on the water\n"
+        )
+        poor_none = (
+            "Photo quality: invalid\nPhoto issue: inland roadside scene; no marine animal is present\n"
+            "Common name: none\nScientific name: none\nConfidence: low\n"
+            "Candidate 1: none | none | low | nothing\n"
+        )
+        data = {"region": "sea-of-cortez", "debug": "1", "verify": "0", "discovery": "0"}
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+        self.captured["model_text"] = poor_dog
+        off = self.post_photo(**data).get_json()
+        self.assertNotEqual(off.get("reason"), "not_marine")
+        self.assertEqual(off.get("message"), "Can't identify from this photo.")
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.captured["model_text"] = poor_dog
+        on = self.post_photo(**data).get_json()
+        self.assertEqual(on.get("reason"), "not_marine")
+        self.assertEqual(on.get("message"), finfindr_server.NOT_MARINE_MESSAGE)
+        self.assertEqual(on["candidates"], [])
+        self.assertEqual(on["meta"]["land_rule"], {"fired": True, "genus": "canis"})
+        self.captured["model_text"] = poor_gull
+        gull = self.post_photo(**data).get_json()
+        self.assertNotEqual(gull.get("reason"), "not_marine")
+        self.assertEqual(gull.get("message"), "Can't identify from this photo.")
+        self.captured["model_text"] = poor_none
+        none = self.post_photo(**data).get_json()
+        self.assertNotEqual(none.get("reason"), "not_marine")
+        self.assertEqual(none.get("message"), "Can't identify from this photo.")
+
+    def test_ff36_table_names_land_taxa_and_never_a_marine_or_water_bird_name(self):
+        for scientific, _common in self.FF36_LAND_NAMES:
+            self.assertTrue(finfindr_server.static_land_genus(scientific), scientific)
+        for scientific, _common in self.FF36_IN_SCOPE_NAMES:
+            self.assertEqual(finfindr_server.static_land_genus(scientific), "", scientific)
+        self.assertEqual(finfindr_server.static_land_genus("Ursus americanus"), "ursus")
+        self.assertEqual(finfindr_server.static_land_genus("cf. Canis lupus familiaris"), "canis")
+        self.assertEqual(finfindr_server.static_land_genus(""), "")
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.LAND_RULE_KEEP_IN_SCOPE_GENERA - {"lontra"})
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_GENERA)
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_SCOPE_ANCESTORS)
+        # FF-51 genera are not part of this live port.
+        for genus in (
+            "habromys", "marmosa", "milvago", "rupornis", "hyles", "kevonones",
+            "venezillo", "cleidogona", "oroperipatus", "orthomorpha", "sonorella",
+        ):
+            self.assertNotIn(genus, finfindr_server.LAND_GENERA, genus)
+            self.assertEqual(finfindr_server.static_land_genus(genus + " species"), "")
+
+    def test_ff36_omits_myotis_buteogallus_cambarus_and_placobdella(self):
+        for scientific, genus in (
+            ("Myotis vivesi", "myotis"),
+            ("Myotis lucifugus", "myotis"),
+            ("Buteogallus anthracinus", "buteogallus"),
+            ("Cambarus bartonii", "cambarus"),
+            ("Placobdella parasitica", "placobdella"),
+        ):
+            self.assertNotIn(genus, finfindr_server.LAND_GENERA, scientific)
+            self.assertEqual(finfindr_server.static_land_genus(scientific), "", scientific)
+            body = self._post_named(scientific, "Animal", "a named taxon")
+            self.assertNotEqual(body.get("reason"), "not_marine", scientific)
+            self.assertNotIn("land_rule", body["meta"], scientific)
+
+    def test_ff36_falco_is_in_the_land_table(self):
+        self.assertEqual(finfindr_server.static_land_genus("Falco peregrinus"), "falco")
+        self.assertIn("falco", finfindr_server.LAND_GENERA)
+        body = self._post_named("Falco peregrinus", "Peregrine Falcon", "a pointed wing")
+        self.assertEqual(body.get("reason"), "not_marine")
+        self.assertEqual(body["meta"]["land_rule"], {"fired": True, "genus": "falco"})
+
+    def test_ff36_water_birds_stay_in_scope_and_have_no_overlap_with_the_land_table(self):
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_GENERA)
+        self.assertFalse(finfindr_server.LAND_GENERA & finfindr_server.WATER_BIRD_SCOPE_ANCESTORS)
+        self.inat_handler = self._lookup_dead
+        for scientific, common, _family in self.FF36_WATER_BIRD_NAMES:
+            self.assertTrue(finfindr_server.static_water_bird(scientific), scientific)
+            self.assertEqual(finfindr_server.static_land_genus(scientific), "", scientific)
+            body = self._post_named(scientific, common, "a water bird")
+            self.assertNotEqual(body.get("reason"), "not_marine", scientific)
+            self.assertEqual(body["candidates"][0]["scientific_name"], scientific)
+            self.assertNotIn("land_rule", body["meta"], scientific)
+
+    def test_ff36_dog_cat_woodchuck_lizard_mouse_are_not_marine_with_a_dead_lookup(self):
+        self.inat_handler = self._lookup_dead
+        for scientific, _common in self.FF36_LAND_NAMES:
+            body = self._post_named(scientific, "Animal", "a clear land animal")
+            self.assertEqual(body.get("reason"), "not_marine", scientific)
+            self.assertEqual(body["candidates"], [], scientific)
+
+    def test_ff36_land_bird_cardinal_is_not_marine_but_heron_pelican_booby_stay_in_scope(self):
+        self.inat_handler = self._lookup_dead
+        cardinal = self._post_named("Cardinalis cardinalis", "Northern Cardinal", "a red crest")
+        self.assertEqual(cardinal.get("reason"), "not_marine")
+        for scientific, common in (
+            ("Ardea herodias", "Great Blue Heron"), ("Pelecanus occidentalis", "Brown Pelican"),
+            ("Sula nebouxii", "Blue-footed Booby"), ("Fregata magnificens", "Magnificent Frigatebird"),
+            ("Egretta thula", "Snowy Egret"),
+        ):
+            body = self._post_named(scientific, common, "a long bill")
+            self.assertNotEqual(body.get("reason"), "not_marine", scientific)
+            self.assertEqual(body["candidates"][0]["scientific_name"], scientific)
+            self.assertNotIn("land_rule", body["meta"], scientific)
+
+    def test_ff36_pinniped_and_sea_otter_and_crabs_and_fish_stay_in_scope(self):
+        self.inat_handler = self._lookup_dead
+        for scientific, common in self.FF36_IN_SCOPE_NAMES:
+            body = self._post_named(scientific, common, "an in-scope animal")
+            self.assertNotEqual(body.get("reason"), "not_marine", scientific)
+            self.assertEqual(body["candidates"][0]["scientific_name"], scientific)
+            self.assertNotIn("land_rule", body["meta"], scientific)
+
+    def test_ff36_kill_switch_off_matches_the_existing_answers_and_makes_no_extra_model_call(self):
+        self.inat_handler = self._lookup_dead
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+        try:
+            body = self._post_named("Felis catus", "Domestic Cat", "a house cat")
+            self.assertNotEqual(body.get("reason"), "not_marine")
+            self.assertEqual(body["candidates"][0]["scientific_name"], "Felis catus")
+            self.assertEqual(len(self.captured["calls"]), 1)
+        finally:
+            os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        self.captured["calls"] = []
+        on = self._post_named("Felis catus", "Domestic Cat", "a house cat")
+        self.assertEqual(on.get("reason"), "not_marine")
+        self.assertEqual(len(self.captured["calls"]), 1)
+
+    def test_ff36_no_name_terrestrial_phrases_and_exceptions_are_the_published_lists(self):
+        self.assertEqual(finfindr_server.CLEARLY_TERRESTRIAL_PHRASES, (
+            "terrestrial mammal",
+            "land mammal",
+            "land animal",
+            "terrestrial animal",
+            "terrestrial pet",
+            "terrestrial canine",
+            "terrestrial feline",
+            "terrestrial carnivore",
+            "terrestrial bird",
+            "land bird",
+        ))
+        self.assertNotIn("not a marine animal", finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        self.assertNotIn("no marine animal", finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        for bare in ("cattle", "horse", "sheep", "goat", "cow", "dog", "cat", "terrestrial"):
+            self.assertNotIn(bare, finfindr_server.CLEARLY_TERRESTRIAL_PHRASES)
+        for phrase in finfindr_server.CLEARLY_TERRESTRIAL_PHRASES:
+            issue = f"distant small {phrase} on grass"
+            self.assertEqual(finfindr_server.no_name_land_phrase(issue, issue), phrase, phrase)
+            self.assertEqual(finfindr_server.clearly_terrestrial_phrase(issue), phrase, phrase)
+        self.assertEqual(len(finfindr_server.CLEARLY_TERRESTRIAL_PHRASES), 10)
+        for required in (
+            "albatross", "frigatebird", "frigate bird", "petrel", "shearwater",
+            "skua", "gannet", "kingfisher", "sandpiper", "plover",
+            "oystercatcher", "turnstone", "land crab", "shore crab", "hermit crab",
+        ):
+            self.assertIn(required, finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES, required)
+        self.assertNotIn("ghost crab", finfindr_server.MARINE_ON_LAND_EXCEPTION_PHRASES)
+        self.assertEqual(
+            finfindr_server.marine_on_land_exception("a land hermit crab on the dune"),
+            "hermit crab",
+        )
+
+    def test_ff36_no_name_terrestrial_phrase_is_not_marine_when_the_rule_is_on(self):
+        """The 29 Nov 2026 dog issue: no name, 'terrestrial mammal' in the issue line."""
+        self.inat_handler = self._lookup_dead
+        dog_none = (
+            "Photo quality: invalid\n"
+            "Photo issue: no marine or aquatic animal; distant small terrestrial mammal on grass at a roadside gas station\n"
+            "Common name: none\nScientific name: none\nGroup: none\n"
+            "Alternative group considered: none\nConfidence: high\n"
+            "Notes: Coordinates are inland West Virginia, and the only animal-like shape is a small dark quadruped on the lawn, not a cnidarian, crayfish, mussel, or fish.\n"
+            "Candidate 1: none | none | low | no aquatic animal is visible to identify\n"
+        )
+        data = {"region": "other", "debug": "1", "verify": "0", "discovery": "0"}
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+        self.captured["model_text"] = dog_none
+        off = self.post_photo(**data).get_json()
+        self.assertNotEqual(off.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", off["meta"])
+        os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+        on = self.post_photo(**data).get_json()
+        self.assertEqual(on.get("reason"), "not_marine")
+        self.assertEqual(on.get("message"), finfindr_server.NOT_MARINE_MESSAGE)
+        self.assertEqual(on["candidates"], [])
+        self.assertEqual(on["meta"]["land_rule"], {
+            "fired": True,
+            "no_name": True,
+            "via": "terrestrial_phrase",
+            "phrase": "terrestrial mammal",
+        })
+
+    def test_ff36_no_name_not_a_marine_animal_alone_is_still_not_enough(self):
+        self.inat_handler = self._lookup_dead
+        none = (
+            "Photo quality: invalid\nPhoto issue: inland roadside scene; no marine animal is present\n"
+            "Common name: none\nScientific name: none\nConfidence: low\n"
+            "Candidate 1: none | none | low | nothing\n"
+        )
+        data = {"region": "sea-of-cortez", "debug": "1", "verify": "0", "discovery": "0"}
+        self.captured["model_text"] = none
+        body = self.post_photo(**data).get_json()
+        self.assertNotEqual(body.get("reason"), "not_marine")
+        self.assertNotIn("land_rule", body["meta"])
+
+    def test_ff36_no_name_terrestrial_phrase_does_not_fire_on_marine_animals_on_land(self):
+        """Seals, sea lions, penguins, marine iguanas, seabirds, and turtles must never be flagged."""
+        self.inat_handler = self._lookup_dead
+        cases = (
+            ("distant terrestrial mammal hauled out on rocks, possibly a sea lion", "Group: marine mammal"),
+            ("land animal on the sand, a seal resting at the tide line", "Notes: harbor seal"),
+            ("terrestrial bird on the rocks; a penguin standing at the shore", "Group: penguin"),
+            ("terrestrial animal on shoreline rock, a marine iguana", "Group: marine reptile"),
+            ("terrestrial bird on the rocks, a gull", "Group: seabird"),
+            ("land animal on the beach, a sea turtle coming ashore", "Group: marine reptile"),
+            ("terrestrial mammal on a rock, looks like a walrus", ""),
+            ("land animal at the waterline, a sea otter", ""),
+            ("terrestrial bird? a pelican on the pier", ""),
+            ("land animal on the beach, a heron", ""),
+        )
+        data = {"region": "other", "debug": "1", "verify": "0", "discovery": "0"}
+        for issue, extra in cases:
+            text = (
+                "Photo quality: poor\nPhoto issue: %s\n"
+                "Common name: none\nScientific name: none\n"
+                "Confidence: low\n%s\n"
+                "Candidate 1: none | none | low | outline only\n"
+            ) % (issue, extra)
+            self.captured["model_text"] = text
+            body = self.post_photo(**data).get_json()
+            self.assertNotEqual(body.get("reason"), "not_marine", issue)
+            self.assertNotIn("land_rule", body.get("meta") or {}, issue)
+
+
+    def test_ff36_anarhynchus_snowy_plover_is_kept_in_scope(self):
+        """Ocean-150 photo 415752970 is Anarhynchus nivosus (Snowy Plover, split from Charadrius)."""
+        self.assertNotIn("anarhynchus", finfindr_server.LAND_GENERA)
+        self.assertIn("anarhynchus", finfindr_server.LAND_RULE_KEEP_IN_SCOPE_GENERA)
+        self.assertIn("charadrius", finfindr_server.LAND_RULE_KEEP_IN_SCOPE_GENERA)
+        self.assertEqual(finfindr_server.static_land_genus("Anarhynchus nivosus"), "")
+        self.assertIsNone(finfindr_server.land_rule_decision("Anarhynchus nivosus"))
+        body = self._post_named("Anarhynchus nivosus", "Snowy Plover", "a pale shorebird")
+        self.assertNotEqual(body.get("reason"), "not_marine")
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Anarhynchus nivosus")
+        self.assertNotIn("land_rule", body["meta"])
+
+    def test_health_returns_only_commit_and_tree(self):
+        """GET /health is read-only and leaks nothing beyond commit and tree."""
+        saved = {
+            name: os.environ.get(name)
+            for name in (
+                "RENDER_GIT_COMMIT", "GIT_COMMIT", "RENDER_GIT_TREE", "GIT_TREE",
+                "XAI_API_KEY", "FINFINDR_EVAL_TOKEN", "FINFINDR_EVAL_OVERRIDE",
+                "FINFINDR_LAND_NOT_MARINE",
+            )
+        }
+        try:
+            os.environ["RENDER_GIT_COMMIT"] = "abc123def456"
+            os.environ["RENDER_GIT_TREE"] = "fedcba9876543210fedcba9876543210fedcba98"
+            os.environ["XAI_API_KEY"] = "secret-key-must-not-leak"
+            os.environ["FINFINDR_EVAL_TOKEN"] = "eval-token-must-not-leak"
+            os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+            os.environ["FINFINDR_LAND_NOT_MARINE"] = "0"
+            os.environ["GIT_COMMIT"] = "should-not-win-over-render"
+            response = self.client.get("/health")
+            body = response.get_json()
+            payload = response.get_data(as_text=True)
+            head = self.client.head("/health")
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.is_json)
+        self.assertEqual(set(body.keys()), {"commit", "tree"})
+        self.assertEqual(body["commit"], "abc123def456")
+        self.assertEqual(body["tree"], "fedcba9876543210fedcba9876543210fedcba98")
+        self.assertEqual(len(body), 2)
+        for forbidden in (
+            "secret-key-must-not-leak", "eval-token-must-not-leak", "LAND_NOT_MARINE",
+            "XAI_API_KEY", "FINFINDR_EVAL", "flags", "model", "models", "ok",
+            "fallback", "config", "environ", "should-not-win-over-render",
+        ):
+            self.assertNotIn(forbidden, payload)
+            self.assertNotIn(forbidden, body)
+        self.assertEqual(head.status_code, 200)
+
+    def test_health_is_empty_when_commit_and_tree_are_unset_and_live_has_no_eval_path(self):
+        saved = {
+            name: os.environ.get(name)
+            for name in ("RENDER_GIT_COMMIT", "GIT_COMMIT", "RENDER_GIT_TREE", "GIT_TREE")
+        }
+        try:
+            for name in saved:
+                os.environ.pop(name, None)
+            # Force tree to empty so a local .git does not fill it in this case.
+            with patch("finfindr_server.app_tree", return_value=""):
+                body = self.client.get("/health").get_json()
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(body, {"commit": "", "tree": ""})
+        src = Path(finfindr_server.__file__).read_text()
+        self.assertNotIn("X-FinFindr-Eval", src)
+        self.assertNotIn("FINFINDR_EVAL_TOKEN", src)
+        self.assertNotIn("FINFINDR_EVAL_OVERRIDE", src)
+        self.assertNotIn("parse_eval_flags", src)
+        self.assertFalse(hasattr(finfindr_server, "parse_eval_flags"))
+        self.assertFalse(hasattr(finfindr_server, "ff35_guard"))
+        self.assertNotIn("FF35_TOKEN_HEADER", src)
+        self.assertNotIn("ff35_guard", src)
 
 class EvalScoreTests(unittest.TestCase):
     def test_default_targets_are_the_stricter_gates(self):

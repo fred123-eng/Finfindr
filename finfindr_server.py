@@ -35,6 +35,10 @@ JPEG_QUALITY = 85
 # grok-4.7 is the current flagship and accepts image input (text + image → text).
 # https://docs.x.ai/docs/models
 DEFAULT_XAI_MODEL = "grok-4.7"
+NOT_MARINE_MESSAGE = (
+    "FinFindr focuses on marine animal identification only. "
+    "Please upload a photo of a marine animal."
+)
 
 # One connection pool for xAI and iNaturalist so repeat calls reuse TLS.
 http = requests.Session()
@@ -84,6 +88,7 @@ HTML = """
   .discovery-card ul { margin: 0.45rem 0 0.2rem 1.1rem; }
   .discovery-card a { color: var(--aqua); }
   .quiet-note { margin-top: 0.55rem; opacity: 0.85; }
+  .not-marine { margin-top: 0.55rem; }
   #fileInput { display: block; width: 100%; max-width: 100%; margin: 1rem auto; font-size: 1rem; color: var(--white); }
   #results { max-width: 800px; margin: 0 auto; }
   .result-card { background: rgba(0,0,0,0.35); border-radius: 16px; margin-bottom: 1.25rem; border: 1px solid rgba(255,255,255,0.1); overflow: hidden; }
@@ -196,6 +201,7 @@ const excludeObservation = document.getElementById("excludeObservation");
 const locationStatus = document.getElementById("locationStatus");
 const MIN_DIMENSION = 32;
 const MAX_BYTES = 20 * 1024 * 1024;
+const NOT_MARINE_MESSAGE = "FinFindr focuses on marine animal identification only. Please upload a photo of a marine animal.";
 const REGION_KEY = "finfindr.region";
 const LOCATION_KEY = "finfindr.location";
 const LIST_KEY = "finfindr.speciesList";
@@ -504,6 +510,18 @@ function appendNearestRecord(box, discovery) {
   box.appendChild(line);
 }
 
+function showNotMarine(card) {
+  card.querySelector("h3").textContent = "Marine animals only";
+  const sciWrap = card.querySelector(".scientific");
+  if (sciWrap) sciWrap.hidden = true;
+  const conf = card.querySelector(".confidence");
+  if (conf) conf.textContent = "";
+  const note = document.createElement("p");
+  note.className = "not-marine";
+  note.textContent = NOT_MARINE_MESSAGE;
+  card.querySelector(".result-body").appendChild(note);
+}
+
 function showPhotoRejection(card, data) {
   card.querySelector("h3").textContent = "Can't identify from this photo";
   const sciWrap = card.querySelector(".scientific");
@@ -787,6 +805,11 @@ async function handleFile(file) {
     const spinner = card.querySelector(".spinner");
     if (spinner) spinner.remove();
 
+    if (data.reason === "not_marine") {
+      showNotMarine(card);
+      addRetry(card);
+      return;
+    }
     if (data.photo_quality === "poor" || data.photo_quality === "invalid") {
       showPhotoRejection(card, data);
       addRetry(card);
@@ -3301,6 +3324,256 @@ def range_rule():
     }
 
 
+# --- FF-36 live port (attempted change): land animals are NOT_MARINE, ON by default ------
+# Named-genus table and no-name phrase rule from staging tree 9145498a (dog no-name included).
+# ON by default for real users. FINFINDR_LAND_NOT_MARINE=0 (or false/off/no) turns it off.
+# No eval-override header, no FINFINDR_SCOPE, no WoRMS/iNat ancestry scope list, no FF-51 genera.
+# Myotis is intentionally omitted: Myotis vivesi is the Sea of Cortez fish-eating bat.
+# Buteogallus stays out of the land table and is not added to the water-bird set (it is a hawk).
+# Freshwater taxa such as Cambarus (crayfish) and Placobdella (leech) are intentionally not listed.
+# Water-bird genera and keep-in-scope marine names are never matched by the land table.
+LAND_NOT_MARINE_FLAG = "FINFINDR_LAND_NOT_MARINE"
+
+LAND_MAMMAL_GENERA = frozenset("""
+canis vulpes urocyon lycalopex cuon lycaon felis lynx puma panthera leopardus herpailurus acinonyx
+neofelis prionailurus caracal procyon nasua bassariscus mephitis spilogale conepatus taxidea mustela
+neogale martes meles ursus equus bos bison ovis capra sus cervus odocoileus alces rangifer antilocapra
+camelus lama vicugna homo rattus mus peromyscus reithrodontomys neotoma sigmodon perognathus
+chaetodipus dipodomys thomomys microtus onychomys sciurus otospermophilus spermophilus ammospermophilus
+neotamias tamias marmota cynomys lepus sylvilagus oryctolagus didelphis dasypus erethizon castor ondatra
+myodes mesocricetus cavia eptesicus antrozous tadarida pipistrellus lasiurus macrotus
+leptonycteris pteropus sorex notiosorex scalopus erinaceus pan gorilla pongo macaca papio alouatta ateles
+cebus loxodonta elephas giraffa ceratotherium diceros tapirus pecari tayassu ovibos oreamnos
+""".split())
+
+LAND_BIRD_GENERA = frozenset("""
+cardinalis pyrrhuloxia passerina pheucticus caracara polyborus falco buteo parabuteo accipiter aquila
+circus elanus geranoaetus cathartes coragyps gymnogyps athene bubo tyto megascops glaucidium
+strix asio corvus pica aphelocoma cyanocitta nucifraga gymnorhinus cyanocorax mimus toxostoma mimodes
+dumetella tyrannus pyrocephalus myiarchus sayornis contopus empidonax streptopelia zenaida columba
+columbina patagioenas leptotila phalaenoptilus chordeiles nyctidromus caprimulgus passer sturnus turdus
+sialia hirundo petrochelidon progne tachycineta stelgidopteryx riparia polioptila auriparus psaltriparus
+baeolophus poecile thryomanes campylorhynchus troglodytes catherpes vireo icterus molothrus agelaius
+sturnella quiscalus euphagus haemorhous spinus carduelis carpodacus melozone pipilo aimophila peucaea
+spizella zonotrichia junco melospiza passerculus ammodramus amphispiza chondestes calamospiza setophaga
+cardellina geothlypis oreothlypis leiothlypis mniotilta seiurus parkesia icteria piranga phainopepla
+bombycilla lanius regulus sitta certhia dryobates melanerpes colaptes sphyrapicus dryocopus gallus
+meleagris callipepla colinus phasianus numida pavo struthio dromaius amazilia calypte archilochus
+selasphorus cynanthus basilinna eugenes psittacara amazona eupsittula cacatua melopsittacus geococcyx
+coccyzus crotophaga cyanocompsa volatinia sporophila saltator eremophila alauda anthus ptiliogonys
+cyrtonyx dendragapus centrocercus tympanuchus bonasa
+""".split())
+
+LAND_REPTILE_AMPHIBIAN_GENERA = frozenset("""
+sceloporus uta urosaurus phrynosoma aspidoscelis cnemidophorus callisaurus dipsosaurus ctenosaura
+sauromalus coleonyx gambelia crotaphytus anolis iguana heloderma crotalus pituophis masticophis coluber
+lampropeltis thamnophis hypsiglena arizona salvadora rhinocheilus phyllorhynchus trimorphodon bogertophis
+elgaria xantusia hemidactylus gopherus terrapene anaxyrus bufo incilius hyla pseudacris lithobates rana
+ambystoma batrachoseps scaphiopus spea eleutherodactylus rhinella
+""".split())
+
+LAND_GENERA = LAND_MAMMAL_GENERA | LAND_BIRD_GENERA | LAND_REPTILE_AMPHIBIAN_GENERA
+
+# Water-bird groups that the land rule must never auto-reject (PO 2026-11-28 8:39 PM ET).
+# On live there is no ancestry scope allow-list, so this set is a keep-in-scope protection
+# only: these names stay out of the land table and are unioned into LAND_RULE_KEEP_IN_SCOPE_GENERA.
+# Phalacrocoracidae and Threskiornithidae are listed so the in-scope set stays complete.
+WATER_BIRD_SCOPE_ANCESTORS = frozenset({
+    "anatidae", "dendrocygnidae", "anseranatidae",
+    "podicipedidae",
+    "pandionidae", "pandion",
+    "alcedinidae", "cerylidae", "halcyonidae",
+    "rallidae",
+    "phoenicopteridae",
+    "ciconiidae",
+    "gaviidae",
+    "anhingidae",
+    "phalacrocoracidae",
+    "threskiornithidae",
+})
+WATER_BIRD_GENERA = frozenset("""
+anas mareca spatula aix aythya netta branta anser cygnus dendrocygna oxyura lophodytes mergus
+mergellus bucephala clangula somateria melanitta histionicus cairina tadorna alopochen chloephaga
+sarkidiornis callonetta amazonetta biziura malacorhynchus stictonetta cereopsis merganetta
+hymenolaimus neochen oressochen chen anseranas heteronetta nomonyx thalassornis plectropterus
+pteronetta nettapus lophonetta speculanas polysticta camptorhynchus
+podiceps aechmophorus tachybaptus podilymbus rollandia poliocephalus
+pandion
+megaceryle ceryle chloroceryle alcedo halcyon todiramphus ceyx dacelo pelargopsis syma tanysiptera
+ispida corythornis actenoides lacedo
+rallus fulica gallinula porphyrio laterallus porzana zapornia coturnicops rallina aramides
+pardirallus amaurornis gallicrex crex porphyrula mustelirallus amaurolimnas
+phoenicopterus phoeniconaias phoenicoparrus
+ciconia mycteria jabiru anastomus ephippiorhynchus leptoptilos
+gavia
+anhinga
+phalacrocorax urile nannopterum microcarbo gulosus leucocarbo
+eudocimus platalea plegadis threskiornis mesembrinibis theristicus ajaja nipponia bostrychia
+""".split())
+
+# Never decided by the land table, even if a genus above were ever mis-entered: marine mammals and
+# reptiles, sea otter and polar bear, marine iguana, the wading, sea and shore birds, and the
+# water-bird genera that the flag keeps in scope.
+LAND_RULE_KEEP_IN_SCOPE_GENERA = frozenset("""
+enhydra lontra amblyrhynchus zalophus callorhinus eumetopias arctocephalus otaria neophoca phocarctos
+mirounga phoca halichoerus pusa monachus leptonychotes odobenus trichechus dugong tursiops delphinus
+orcinus megaptera balaenoptera eschrichtius physeter chelonia caretta eretmochelys lepidochelys
+natator dermochelys hydrophis laticauda pelamis ardea egretta butorides nycticorax nyctanassa
+bubulcus pelecanus fregata sula phalacrocorax larus thalasseus sterna onychoprion phaethon
+haematopus charadrius anarhynchus numenius calidris arenaria actitis tringa limosa eudocimus platalea
+spheniscus diomedea procellaria puffinus oceanodroma hydrobates stercorarius uria cepphus
+""".split()) | WATER_BIRD_GENERA
+LAND_RULE_KEEP_IN_SCOPE_SPECIES = frozenset({"ursus maritimus"})
+# Anarhynchus (Snowy Plover, split from Charadrius) is kept in scope: ocean-150 photo 415752970 is Anarhynchus nivosus.
+
+_NAME_NOISE = re.compile(r"\b(?:cf|aff|sp|spp|nr)\b\.?|[()\[\]?]|\bx\b")
+
+# FF-36 no-name land phrases (attempted change). Used only when the land rule is on and
+# there is no scientific name. The Photo issue line must contain one of these phrases.
+# "Not a marine animal" alone is not enough. Bare livestock words (cattle, horse, sheep,
+# goat, cow, dog, cat) are not in this list: they collide with named marine replies
+# (Cattle Egret, horse conch). Bare "terrestrial" is also omitted: stored marine-iguana
+# and ghost-crab replies use "terrestrial iguana/lizard" and "semi-terrestrial".
+CLEARLY_TERRESTRIAL_PHRASES = (
+    "terrestrial mammal",
+    "land mammal",
+    "land animal",
+    "terrestrial animal",
+    "terrestrial pet",
+    "terrestrial canine",
+    "terrestrial feline",
+    "terrestrial carnivore",
+    "terrestrial bird",
+    "land bird",
+)
+
+# If any of these appear in the Photo issue line or the rest of the model reply,
+# the no-name terrestrial-phrase rule must not fire. These are marine or coastal
+# animals that sit on land, rocks, or beaches.
+MARINE_ON_LAND_EXCEPTION_PHRASES = (
+    "sea lion", "sealion", "seal", "walrus", "pinniped",
+    "sea otter", "otter", "polar bear", "penguin",
+    "marine iguana", "amblyrhynchus",
+    "sea turtle", "marine turtle",
+    "sea snake",
+    "gull", "tern", "pelican", "heron", "egret", "cormorant",
+    "frigatebird", "frigate bird", "booby", "tropicbird",
+    "oystercatcher", "plover", "curlew", "sandpiper", "yellowlegs",
+    "gannet", "albatross", "petrel", "shearwater", "skua", "jaeger",
+    "auk", "murre", "guillemot", "puffin",
+    "shorebird", "seabird", "sea bird", "wader", "wading bird", "osprey",
+    "kingfisher", "turnstone",
+    "dolphin", "whale", "porpoise", "orca", "manatee", "dugong", "cetacean",
+    "marine mammal", "marine reptile", "marine bird",
+    # PO 29 Nov 2026, 9:05 PM ET: contiguous crab phrases only.
+    # "hermit crab" also matches "land hermit crab". "ghost crab" is not
+    # added; it is not one of the three phrases the PO named.
+    "land crab", "shore crab", "hermit crab",
+)
+
+
+def land_not_marine_enabled():
+    """ON by default. FINFINDR_LAND_NOT_MARINE=0 (or false/off/no) turns the land rule off."""
+    raw = os.environ.get(LAND_NOT_MARINE_FLAG)
+    if raw is None:
+        return True
+    flag = raw.strip().lower()
+    return flag not in ("0", "false", "off", "no")
+
+
+def _phrase_regex(phrases):
+    escaped = [re.escape(item) for item in sorted(phrases, key=len, reverse=True)]
+    return re.compile(r"\b(?:%s)\b" % "|".join(escaped), re.IGNORECASE)
+
+
+_CLEARLY_TERRESTRIAL = _phrase_regex(CLEARLY_TERRESTRIAL_PHRASES)
+_MARINE_ON_LAND_EXCEPTION = _phrase_regex(MARINE_ON_LAND_EXCEPTION_PHRASES)
+
+
+def clearly_terrestrial_phrase(issue):
+    """The first clearly terrestrial phrase in the Photo issue line, else ''."""
+    match = _CLEARLY_TERRESTRIAL.search(issue or "")
+    return match.group(0).lower() if match else ""
+
+
+def marine_on_land_exception(text):
+    """The first marine-on-land exception phrase in the text, else ''."""
+    match = _MARINE_ON_LAND_EXCEPTION.search(text or "")
+    return match.group(0).lower() if match else ""
+
+
+def no_name_land_phrase(issue, full_text=""):
+    """The terrestrial phrase that should make a no-name reply NOT_MARINE, else ''.
+
+    The Photo issue line must contain a clearly terrestrial phrase. "Not a
+    marine animal" alone is not enough. If the issue line or the rest of the
+    model reply names a marine-on-land animal (see MARINE_ON_LAND_EXCEPTION_PHRASES),
+    this returns '' so the rule does not fire. Used only when the land rule is
+    on and there is no scientific name.
+    """
+    phrase = clearly_terrestrial_phrase(issue)
+    if not phrase:
+        return ""
+    if marine_on_land_exception(issue) or marine_on_land_exception(full_text):
+        return ""
+    return phrase
+
+
+def _scientific_genus(scientific):
+    cleaned = _NAME_NOISE.sub(" ", (scientific or "").lower())
+    parts = re.findall(r"[a-z]+", cleaned)
+    return (parts[0], parts) if parts else ("", [])
+
+
+def static_land_genus(scientific):
+    """The genus when the name is a clearly terrestrial taxon in the FF-36 table, else ''.
+
+    Pure string logic: handles a subspecies ("Canis lupus familiaris"), a leading cf., and
+    capital letters. Never matches a keep-in-scope genus or Ursus maritimus.
+    """
+    genus, parts = _scientific_genus(scientific)
+    if not genus:
+        return ""
+    if genus in LAND_RULE_KEEP_IN_SCOPE_GENERA:
+        return ""
+    if len(parts) > 1 and f"{genus} {parts[1]}" in LAND_RULE_KEEP_IN_SCOPE_SPECIES:
+        return ""
+    return genus if genus in LAND_GENERA else ""
+
+
+def static_water_bird(scientific):
+    """The genus when the name is in the FF-36 water-bird in-scope set, else ''.
+
+    Used only when FINFINDR_LAND_NOT_MARINE is on. Pure string logic; no network.
+    """
+    genus, _parts = _scientific_genus(scientific)
+    if not genus:
+        return ""
+    if genus in WATER_BIRD_GENERA or genus in WATER_BIRD_SCOPE_ANCESTORS:
+        return genus
+    return ""
+
+
+def land_rule_decision(scientific, photo_issue="", text=""):
+    """Meta dict when the land rule should return NOT_MARINE, else None. No network."""
+    if not land_not_marine_enabled():
+        return None
+    if scientific:
+        genus = static_land_genus(scientific)
+        if genus:
+            return {"fired": True, "genus": genus}
+        return None
+    phrase = no_name_land_phrase(photo_issue, text)
+    if phrase:
+        return {
+            "fired": True,
+            "no_name": True,
+            "via": "terrestrial_phrase",
+            "phrase": phrase,
+        }
+    return None
+
+
 def parse_photo_quality(text):
     value = _field_value(_result_lines(text or ""), "Photo quality").lower()
     if value in ("good", "poor", "invalid"):
@@ -3549,6 +3822,43 @@ def _permissions_policy(response):
     return response
 
 
+def app_commit():
+    """Deployed commit when Render (or GIT_COMMIT) sets it, else ''."""
+    return (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "").strip()
+
+
+def app_tree():
+    """Git tree when available, else ''. Never reads secrets or feature flags.
+
+    On Render the tree is usually unset unless RENDER_GIT_TREE or GIT_TREE is
+    provided. Locally, git rev-parse HEAD^{tree} is used when .git is present.
+    """
+    for name in ("RENDER_GIT_TREE", "GIT_TREE"):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    try:
+        import subprocess
+        root = os.path.dirname(os.path.abspath(__file__))
+        out = subprocess.check_output(
+            ["git", "-C", root, "rev-parse", "HEAD^{tree}"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+        return out.decode("ascii", "replace").strip()
+    except Exception:
+        return ""
+
+
+@app.route("/health", methods=["GET", "HEAD"])
+def health():
+    """Read-only. Returns only commit and tree. No secrets, env, config, or flags."""
+    return jsonify({
+        "commit": app_commit(),
+        "tree": app_tree(),
+    })
+
+
 @app.route("/identify", methods=["GET", "HEAD"])
 def identify_get():
     return jsonify({"error": "Use POST to identify a photo."}), 405
@@ -3646,6 +3956,38 @@ def identify():
     text = apply_standard_names(_extract_text(data), species)
     photo_quality = parse_photo_quality(text)
     photo_issue = _field_value(text, "Photo issue")
+    parsed_candidates = parse_model_candidates(text)
+    named = parsed_candidates[0]["scientific_name"] if parsed_candidates else ""
+    # FF-36 (attempted change, ON by default): a named land-table taxon, or a
+    # no-name reply whose Photo issue line has a clearly terrestrial phrase,
+    # is NOT_MARINE. This runs before the poor-photo stop and before
+    # verification or off-list lookups, so the rule makes no new network call.
+    land_rule = land_rule_decision(named, photo_issue, text)
+    if land_rule:
+        total_ms = int(round((time.monotonic() - request_started) * 1000))
+        meta = _identification_meta(
+            mode, sent, available, truncated, source, list_fetch_ms, model_ms,
+            tokens, token_source, answered, image_px, fallback_used, attempts,
+            False, 0, 0, total_ms, "not_marine",
+        )
+        meta["photo_quality"] = photo_quality
+        meta["evidence"] = ["not_marine"]
+        meta["land_rule"] = land_rule
+        meta["range_km"] = range_km()
+        meta["range_max"] = range_record_limit()
+        meta["range_rule"] = range_rule_text()
+        _log_identification(region["id"], meta)
+        return jsonify({
+            "result_text": text,
+            "region_label": region_label,
+            "certainty": "unsure",
+            "photo_quality": photo_quality,
+            "reason": "not_marine",
+            "message": NOT_MARINE_MESSAGE,
+            "candidates": [],
+            "discovery": None,
+            "meta": meta,
+        })
     if photo_quality in ("poor", "invalid"):
         total_ms = int(round((time.monotonic() - request_started) * 1000))
         meta = _identification_meta(
@@ -3670,7 +4012,6 @@ def identify():
             "discovery": None,
             "meta": meta,
         })
-    parsed_candidates = parse_model_candidates(text)
     off_list_proposed = sum(1 for item in parsed_candidates if item.get("off_list"))
     candidates = _prepare_off_list_candidates(parsed_candidates, species)
     off_list_kept = sum(1 for item in candidates if item.get("off_list"))
