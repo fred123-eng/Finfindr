@@ -3506,13 +3506,68 @@ def _call_vision_model(jpeg_bytes, prompt, model, timeout, api_key, extra_images
 
 
 def model_call_timeout():
-    """Seconds each model is allowed. Both grok-4 and grok-4.7 get this. Default 180."""
+    """Seconds each model is allowed. Both grok-4 and grok-4.7 get this. Default 180.
+
+    FF-50: with LONG_WAIT on (eval header only on staging) the cap is LONG_WAIT_MODEL_SECONDS.
+    """
+    if long_wait_enabled():
+        return LONG_WAIT_MODEL_SECONDS
     return _env_seconds("XAI_MODEL_TIMEOUT", 180, 30, 240)
 
 
 def job_wall_seconds():
-    """Hard cap for one identification. Default 240s, above the measured 109s max."""
+    """Hard cap for one identification. Default 240s, above the measured 109s max.
+
+    FF-50: with LONG_WAIT on (eval header only on staging) the wall is LONG_WAIT_WALL_SECONDS.
+    """
+    if long_wait_enabled():
+        return LONG_WAIT_WALL_SECONDS
     return _env_seconds("FINFINDR_JOB_WALL", 240, 60, 360)
+
+
+# FF-50 (attempted change, default OFF): give full-size (1024 px) photo jobs more time.
+# Only the main identify model cap and the job wall change, and only when
+# FINFINDR_LONG_WAIT is on or an authorised eval request sends LONG_WAIT=1.
+# 270 s model cap + about 13 s cold list fetch + about 2 s other work stays under
+# the 300 s wall, which equals the existing gunicorn --timeout 300.
+LONG_WAIT_FLAG = "FINFINDR_LONG_WAIT"
+LONG_WAIT_MODEL_SECONDS = 270.0
+LONG_WAIT_WALL_SECONDS = 300.0
+
+
+def long_wait_enabled():
+    """FINFINDR_LONG_WAIT=1 raises the model cap to 270 s and the job wall to 300 s. Default OFF.
+
+    When unset or off, the caps are XAI_MODEL_TIMEOUT (180 s) and FINFINDR_JOB_WALL
+    (240 s) exactly as on 2e2d4f2f. An authorised eval request may set it for one
+    request through the eval flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(LONG_WAIT_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(LONG_WAIT_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def _job_wall_for(eval_override):
+    """The job wall for a request carrying this eval override (None = no override)."""
+    token = _EVAL_OVERRIDES.set(eval_override)
+    try:
+        return job_wall_seconds()
+    finally:
+        _EVAL_OVERRIDES.reset(token)
+
+
+def _job_record_wall(job):
+    """Wall for a stored job. A job started with LONG_WAIT on carries wall_s; others use the default."""
+    raw = job.get("wall_s") if isinstance(job, dict) else None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return job_wall_seconds()
+    if value < 60 or value > 360:
+        return job_wall_seconds()
+    return value
 
 
 TIMEOUT_UNSURE_FLAG = "FINFINDR_TIMEOUT_UNSURE"
@@ -6603,7 +6658,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6731,6 +6786,7 @@ def flags_snapshot():
             "XAI_MODELS": _safe_value(",".join(configured_models())),
             "TIMEOUT_UNSURE": timeout_unsure_enabled(),
             "TRAIT_HINTS": trait_hints_enabled(),
+            "LONG_WAIT": long_wait_enabled(),
         }
     finally:
         _EVAL_OVERRIDES.reset(token)
@@ -7055,9 +7111,10 @@ def _wall_timeout_response(started):
     })
 
 
-def _identify_chunks(worker, started, final):
+def _identify_chunks(worker, started, final, wall=None):
     """Whitespace heartbeats, then one JSON body. Stops at the response wall."""
-    wall = response_wall_seconds()
+    if wall is None:
+        wall = response_wall_seconds()
     while worker.is_alive():
         if time.monotonic() - started >= wall:
             payload = _ensure_meta(_wall_timeout_response(started), started)
@@ -7268,13 +7325,18 @@ def identify():
                 "error": "Please upload a valid photo",
                 "meta": stamp_meta({}, time.monotonic()),
             }), 400
-        job_write(job_id, {
+        record = {
             "id": job_id,
             "status": "pending",
             "progress": "Queued",
             "created_at": time.time(),
             "result": None,
-        })
+        }
+        job_wall = _job_wall_for(eval_override)
+        if job_wall != job_wall_seconds():
+            # FF-50: the status poll has no eval context, so a LONG_WAIT job keeps its own wall.
+            record["wall_s"] = job_wall
+        job_write(job_id, record)
         worker = threading.Thread(
             target=_execute_job, args=(job_id, image_bytes, fields, eval_override), name="finfindr-job", daemon=True,
         )
@@ -7300,14 +7362,15 @@ def identify():
 
     worker = threading.Thread(target=run, name="finfindr-identify", daemon=True)
     worker.start()
-    worker.join(min(15.0, response_wall_seconds()))
+    sync_wall = _job_wall_for(eval_override)
+    worker.join(min(15.0, sync_wall))
     if not worker.is_alive():
         if holder.get("error"):
             raise holder["error"]
         return _ensure_meta(holder.get("out") or _unsure_crash_body(), started)
 
     def generate():
-        yield from _identify_chunks(worker, started, lambda: holder.get("out") or _unsure_crash_body())
+        yield from _identify_chunks(worker, started, lambda: holder.get("out") or _unsure_crash_body(), sync_wall)
 
     return Response(
         generate(),
@@ -7328,7 +7391,7 @@ def identify_status(job_id):
     age = time.time() - float(job.get("created_at") or time.time())
     status = job.get("status") or "pending"
     result = job.get("result")
-    if status in ("pending", "running") and age > job_wall_seconds():
+    if status in ("pending", "running") and age > _job_record_wall(job):
         status = "timeout"
         result = _force_unsure(result if isinstance(result, dict) else _timeout_result())
     body = {

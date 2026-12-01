@@ -159,6 +159,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("FINFINDR_FIRST_GUESS_MODEL", None)
         os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
         os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_LONG_WAIT", None)
         os.environ["FINFINDR_INAT_MIN_INTERVAL"] = "0"
         os.environ["FINFINDR_MODEL_CACHE"] = "0"
         self.cache_dir = tempfile.mkdtemp(prefix="finfindr-cache-")
@@ -5692,6 +5693,7 @@ class UnsurePromoteTests(unittest.TestCase):
 FF34_ENV = (
     "FINFINDR_UNSURE_PROMOTE", "FINFINDR_NOT_IN_REGION", "FINFINDR_LOOKALIKE_PASS", "FINFINDR_FIRST_GUESS",
     "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE", "FINFINDR_TRAIT_HINTS",
+    "FINFINDR_LONG_WAIT",
 )
 FF34_TOKEN = "ff34-test-token-8c1f6a0d"
 FF34_VOLATILE = re.compile(r"(_ms$|^total_ms$|^attempts$|^call_timing$|^ms$|^external_calls$|^inat_throttled$|^list_wait_s$)")
@@ -5837,7 +5839,7 @@ class Ff34Tests(unittest.TestCase):
                 self.assertNotIn(value, dumped)
             flags = body["meta"]["flags"]
             self.assertEqual(set(flags), {
-                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "VERIFY",
+                "UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "VERIFY",
                 "DISCOVERY", "VERIFY_ACCEPT_LIKELY", "MODEL_CACHE", "EVAL_OVERRIDE", "INSTRUMENT", "SCOPE", "RANGE_KM",
                 "RANGE_MAX", "LOOKALIKE_MODEL", "FIRST_GUESS_MODEL", "XAI_SEED", "XAI_TEMPERATURE", "XAI_MODELS",
             })
@@ -6151,7 +6153,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -6832,3 +6834,172 @@ class CallTimingIdentifyTests(unittest.TestCase):
         text = response.get_data(as_text=True) + "\n" + "\n".join(logs.output)
         self.assertNotIn(CALL_TIMING_SENTINEL, text)
         self.assertNotIn(CALL_TIMING_SENTINEL, json.dumps(body))
+
+
+class LongWaitTests(unittest.TestCase):
+    """FF-50: LONG_WAIT (default OFF) raises only the main model cap (180 -> 270 s) and the job wall (240 -> 300 s)."""
+
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    _taxa = UnsurePromoteTests._taxa
+    _species = UnsurePromoteTests._species
+    GULL_TEXT = UnsurePromoteTests.GULL_TEXT
+
+    def setUp(self):
+        Ff34Tests.setUp(self)
+        os.environ.pop("XAI_MODEL_TIMEOUT", None)
+        os.environ.pop("FINFINDR_JOB_WALL", None)
+
+    def tearDown(self):
+        os.environ.pop("XAI_MODELS", None)
+        Ff34Tests.tearDown(self)
+
+    def _post(self, headers=None, handler=None, **extra):
+        return Ff34Tests._post(self, headers=headers, handler=handler, **extra)
+
+    def _eval_headers(self, flags="", token=FF34_TOKEN):
+        return Ff34Tests._eval_headers(self, flags, token)
+
+    def _enable_override(self):
+        return Ff34Tests._enable_override(self)
+
+    def _main_timeouts(self):
+        return [c["timeout"] for c in self.captured.get("calls") or [] if not c["verify"] and not c["offlist_followup"]]
+
+    def test_long_wait_is_off_by_default_and_caps_are_unchanged(self):
+        self.assertFalse(finfindr_server.long_wait_enabled())
+        self.assertEqual(finfindr_server.model_call_timeout(), 180.0)
+        self.assertEqual(finfindr_server.job_wall_seconds(), 240.0)
+        self.assertIs(finfindr_server.flags_snapshot()["LONG_WAIT"], False)
+        self.assertIn("LONG_WAIT", finfindr_server.EVAL_OVERRIDE_FLAGS)
+
+    def test_env_caps_still_apply_when_long_wait_is_off(self):
+        os.environ["XAI_MODEL_TIMEOUT"] = "150"
+        os.environ["FINFINDR_JOB_WALL"] = "200"
+        try:
+            self.assertEqual(finfindr_server.model_call_timeout(), 150.0)
+            self.assertEqual(finfindr_server.job_wall_seconds(), 200.0)
+        finally:
+            os.environ.pop("XAI_MODEL_TIMEOUT", None)
+            os.environ.pop("FINFINDR_JOB_WALL", None)
+
+    def test_long_wait_override_sets_270_and_300_and_snapshot_stays_env(self):
+        token = finfindr_server._EVAL_OVERRIDES.set({"flags": {"FINFINDR_LONG_WAIT": True}, "job_id": "x"})
+        try:
+            self.assertTrue(finfindr_server.long_wait_enabled())
+            self.assertEqual(finfindr_server.model_call_timeout(), 270.0)
+            self.assertEqual(finfindr_server.job_wall_seconds(), 300.0)
+            self.assertIs(finfindr_server.flags_snapshot()["LONG_WAIT"], False)
+        finally:
+            finfindr_server._EVAL_OVERRIDES.reset(token)
+        self.assertEqual(finfindr_server.model_call_timeout(), 180.0)
+        self.assertLess(
+            finfindr_server.LONG_WAIT_MODEL_SECONDS + 15.0, finfindr_server.LONG_WAIT_WALL_SECONDS,
+        )
+
+    def test_flag_off_request_uses_180_cap_and_240_budget(self):
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._post(models="grok-4.7", discovery="0").get_json()
+        self.assertEqual(body["meta"]["budget_s"], 240)
+        self.assertIs(body["meta"]["flags"]["LONG_WAIT"], False)
+        self.assertNotIn("eval_override", body["meta"])
+        timeouts = self._main_timeouts()
+        self.assertTrue(timeouts)
+        self.assertTrue(all(t <= 180.0 for t in timeouts), timeouts)
+        self.assertEqual(max(timeouts), 180.0)
+
+    def test_eval_header_long_wait_sets_270_cap_and_300_budget(self):
+        self._enable_override()
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._post(
+            headers=self._eval_headers("LONG_WAIT=1,SKIP_OFFLIST_FOLLOWUP=1"), models="grok-4.7", discovery="0",
+        ).get_json()
+        self.assertIs(body["meta"]["eval_override"]["flags"]["LONG_WAIT"], True)
+        self.assertIs(body["meta"]["flags"]["LONG_WAIT"], False)
+        self.assertEqual(body["meta"]["budget_s"], 300)
+        timeouts = self._main_timeouts()
+        self.assertEqual(timeouts[0], 270.0)
+        self.assertNotIn("TOKEN", json.dumps(body["meta"]["flags"]))
+        self.assertNotIn(FF34_TOKEN, json.dumps(body))
+
+    def test_eval_header_long_wait_zero_is_the_default(self):
+        self._enable_override()
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._post(headers=self._eval_headers("LONG_WAIT=0"), models="grok-4.7", discovery="0").get_json()
+        self.assertIs(body["meta"]["eval_override"]["flags"]["LONG_WAIT"], False)
+        self.assertEqual(body["meta"]["budget_s"], 240)
+        self.assertEqual(self._main_timeouts()[0], 180.0)
+
+    def test_unauthorised_long_wait_header_is_refused(self):
+        os.environ.pop("FINFINDR_EVAL_OVERRIDE", None)
+        response = self._post(headers=self._eval_headers("LONG_WAIT=1"))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(len(self.captured.get("calls") or []), 0)
+
+    def test_status_poll_uses_the_stored_wall_for_a_long_wait_job(self):
+        old = time.time() - 260.0
+        finfindr_server.job_write("ff48long", {
+            "id": "ff48long", "status": "running", "progress": "Identifying",
+            "created_at": old, "result": None, "wall_s": 300.0,
+        })
+        finfindr_server.job_write("ff48default", {
+            "id": "ff48default", "status": "running", "progress": "Identifying",
+            "created_at": old, "result": None,
+        })
+        long_job = self.client.get("/identify/status/ff48long").get_json()
+        default_job = self.client.get("/identify/status/ff48default").get_json()
+        self.assertEqual(long_job["status"], "running")
+        self.assertEqual(default_job["status"], "timeout")
+        self.assertEqual(default_job["result"]["certainty"], "unsure")
+        finfindr_server.job_write("ff48late", {
+            "id": "ff48late", "status": "running", "progress": "Identifying",
+            "created_at": time.time() - 301.0, "result": None, "wall_s": 300.0,
+        })
+        self.assertEqual(self.client.get("/identify/status/ff48late").get_json()["status"], "timeout")
+
+    def test_stored_wall_out_of_range_falls_back_to_default(self):
+        self.assertEqual(finfindr_server._job_record_wall({"wall_s": 9999}), 240.0)
+        self.assertEqual(finfindr_server._job_record_wall({"wall_s": "x"}), 240.0)
+        self.assertEqual(finfindr_server._job_record_wall({}), 240.0)
+        self.assertEqual(finfindr_server._job_record_wall({"wall_s": 300}), 300.0)
+
+    def test_async_job_record_has_wall_only_when_long_wait_is_on(self):
+        self._enable_override()
+        os.environ["XAI_MODELS"] = "grok-4.7"
+        self.captured["model_text"] = self.GULL_TEXT
+        seen = {}
+        real_write = finfindr_server.job_write
+
+        def spy(job_id, data):
+            if data.get("status") == "pending":
+                seen[job_id] = dict(data)
+            return real_write(job_id, data)
+
+        with patch.object(finfindr_server, "job_write", side_effect=spy):
+            on = self._post(headers=self._eval_headers("LONG_WAIT=1"), models="grok-4.7", discovery="0", sync="0")
+            off = self._post(headers=self._eval_headers("SKIP_OFFLIST_FOLLOWUP=1"), models="grok-4.7", discovery="0", sync="0")
+            plain = self._post(models="grok-4.7", discovery="0", sync="0")
+            for resp in (on, off, plain):
+                self.assertEqual(resp.status_code, 202)
+            ids = [r.get_json()["job_id"] for r in (on, off, plain)]
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                states = [self.client.get("/identify/status/" + i).get_json()["status"] for i in ids]
+                if all(s in ("done", "timeout") for s in states):
+                    break
+                time.sleep(0.05)
+        self.assertEqual(seen[ids[0]].get("wall_s"), 300.0)
+        self.assertNotIn("wall_s", seen[ids[1]])
+        self.assertNotIn("wall_s", seen[ids[2]])
+        done = self.client.get("/identify/status/" + ids[0]).get_json()
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["result"]["meta"]["budget_s"], 300)
+
+    def test_job_wall_helper_used_by_sync_and_async_paths(self):
+        # Direct check of the helper used by the sync path:
+        self.assertEqual(finfindr_server._job_wall_for({"flags": {"FINFINDR_LONG_WAIT": True}, "job_id": ""}), 300.0)
+        self.assertEqual(finfindr_server._job_wall_for(None), 240.0)
+        self.assertEqual(finfindr_server._job_wall_for({"flags": {"FINFINDR_SKIP_OFFLIST_FOLLOWUP": True}, "job_id": ""}), 240.0)
