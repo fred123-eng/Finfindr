@@ -1678,8 +1678,31 @@ CORTEZ_TRAIT_HINT_EXTRA_LINES = (
 )
 
 
+# FF-41 widened (attempted change, default OFF): seven more look-alike groups that come from
+# public confusion pairs, not from any test or holdout truth. Same wording rules as above:
+# morphology only, each claim from a named public source (see ff41-widened-hints-wording-20261203.md).
+CORTEZ_TRAIT_HINT_WIDE_LINES = (
+    "- Scalloped hammerhead (Sphyrna lewini), smooth hammerhead (Sphyrna zygaena), or great hammerhead (Sphyrna mokarran): a broadly convex front margin of the head with a prominent central indentation and a notch near each end of the hammer means Sphyrna lewini. A broadly convex front margin with side indentations but no central indentation means Sphyrna zygaena. A nearly straight front margin in adults and a very tall, curved, pointed first dorsal fin means Sphyrna mokarran. Do not decide this group from body colour.",
+    "- Green turtle (Chelonia mydas), hawksbill (Eretmochelys imbricata), or olive ridley (Lepidochelys olivacea): four pairs of lateral scutes on the carapace, one pair of large scales between the eyes, and a serrated beak edge mean the green turtle. Four pairs of lateral scutes, two pairs of scales between the eyes, overlapping scutes, and a hawk-like beak mean the hawksbill. Five to nine pairs of lateral scutes on a heart-shaped carapace means the olive ridley. Do not decide this group from shell colour.",
+    "- Giant manta (Mobula birostris) or Munk's devil ray (Mobula munkiana): a mouth at the very front of a wide head, between paddle-like head extensions, means Mobula birostris. A mouth on the underside of the head, strongly pointed wing tips with a nearly straight front edge, and a small dorsal fin at the base of a short slender tail means Mobula munkiana. Do not decide this pair from colour.",
+    "- Panamic green moray (Gymnothorax castaneus) or jewel moray (Muraena lentiginosa): a heavy blunt snout, a tubular front nostril, and a rear nostril that is only a raised rim means Gymnothorax castaneus. A moderate, more or less conical snout with both nostrils distinctly tubular means Muraena lentiginosa. Do not decide this pair from body colour or spotting.",
+    "- Leopard grouper (Mycteroperca rosacea), Gulf grouper (Mycteroperca jordani), or broomtail grouper (Mycteroperca xenarcha): a straight rear margin on the tail fin of adults and a third dorsal spine that is the longest means Mycteroperca rosacea. A straight to slightly concave tail margin with the fourth and fifth dorsal spines the longest means Mycteroperca jordani. A jagged, saw-toothed tail margin, strongly pointed rear ends on the soft dorsal and anal fins, and dorsal spines 2 to 7 of about equal length means Mycteroperca xenarcha. Do not decide this group from body colour or spotting.",
+    "- Long-spine porcupinefish (Diodon holocanthus) or spotfin burrfish (Chilomycterus reticulatus): many long (longer than the eye), slender, erectile spines and no spines on top of the tail base means Diodon holocanthus. Fewer, short (shorter than the eye), fixed, triangular spines, with one or two spines on top of the tail base, means Chilomycterus reticulatus. Do not decide this pair from spotting.",
+    "- Reef cornetfish (Fistularia commersonii) or Chinese trumpetfish (Aulostomus chinensis): a very long, square, tubular body with no fin spines and a forked tail fin with a long central filament means Fistularia commersonii. A compressed body with a row of 8 to 13 small isolated spines before the dorsal fin, a barbel on the chin, and a rounded tail fin means Aulostomus chinensis. Do not decide this pair from body colour.",
+)
+
+
 def cortez_identify_lookalike_lines():
     """Look-alike lines for the first identify prompt. Flag off = today's lines, unchanged."""
+    if trait_hints_wide_enabled():
+        return (
+            CORTEZ_LOOKALIKE_LINES[0],
+            CORTEZ_LOOKALIKE_LINES[1],
+            CORTEZ_TRAIT_HINT_STAR_LINE,
+            *CORTEZ_LOOKALIKE_LINES[3:],
+            *CORTEZ_TRAIT_HINT_EXTRA_LINES,
+            *CORTEZ_TRAIT_HINT_WIDE_LINES,
+        )
     if not trait_hints_enabled():
         return CORTEZ_LOOKALIKE_LINES
     return (
@@ -6418,6 +6441,27 @@ def trait_hints_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+TRAIT_HINTS_WIDE_FLAG = "FINFINDR_TRAIT_HINTS_WIDE"
+
+
+def trait_hints_wide_enabled():
+    """FINFINDR_TRAIT_HINTS_WIDE=1 adds the FF-41 widened morphology hints (attempted change, not measured). Default OFF.
+
+    A superset of TRAIT_HINTS: the same sea-star line and seven extra lines, plus seven more
+    look-alike groups (hammerheads, sea turtles, manta/devil ray, morays, Mycteroperca groupers,
+    porcupinefish/burrfish, cornetfish/trumpetfish). Only the first Cortez identify prompt changes;
+    no other prompt, parser, certainty rule or response field changes. When both flags are on
+    the widened list is used. When off, the prompt is byte-identical to tree 68daf66d. An
+    authorised eval request may set TRAIT_HINTS_WIDE=1 for one request through the eval
+    flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(TRAIT_HINTS_WIDE_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(TRAIT_HINTS_WIDE_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
 AGREEMENT_CHECK_FLAG = "FINFINDR_AGREEMENT_CHECK"
 # Seconds kept free on the job wall after the second call, for the rest of the pipeline.
 AGREEMENT_RESERVE_S = 20.0
@@ -6850,7 +6894,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -6983,6 +7027,9 @@ def flags_snapshot():
         if agreement_check_enabled():
             # FF-52: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["AGREEMENT_CHECK"] = True
+        if trait_hints_wide_enabled():
+            # FF-41 widened: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["TRAIT_HINTS_WIDE"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot

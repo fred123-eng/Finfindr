@@ -159,6 +159,7 @@ class IdentifyTests(unittest.TestCase):
         os.environ.pop("FINFINDR_FIRST_GUESS_MODEL", None)
         os.environ.pop("FINFINDR_SKIP_OFFLIST_FOLLOWUP", None)
         os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
         os.environ.pop("FINFINDR_LONG_WAIT", None)
         os.environ["FINFINDR_INAT_MIN_INTERVAL"] = "0"
         os.environ["FINFINDR_MODEL_CACHE"] = "0"
@@ -5356,6 +5357,7 @@ class FirstGuessRuleTests(unittest.TestCase):
         self.assertIsNone(finfindr_server.parse_first_guess_reply("Confidence: high\nTrait: a fin\n"))
 
 
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -5692,7 +5694,7 @@ class UnsurePromoteTests(unittest.TestCase):
 
 FF34_ENV = (
     "FINFINDR_UNSURE_PROMOTE", "FINFINDR_NOT_IN_REGION", "FINFINDR_LOOKALIKE_PASS", "FINFINDR_FIRST_GUESS",
-    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE", "FINFINDR_TRAIT_HINTS",
+    "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN", "FINFINDR_INSTRUMENT", "FINFINDR_TIMEOUT_UNSURE", "FINFINDR_TRAIT_HINTS", "FINFINDR_TRAIT_HINTS_WIDE",
     "FINFINDR_LONG_WAIT",
 )
 FF34_TOKEN = "ff34-test-token-8c1f6a0d"
@@ -6153,7 +6155,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -6312,9 +6314,11 @@ class TraitHintsTests(unittest.TestCase):
 
     def setUp(self):
         os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
 
     def tearDown(self):
         os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
         # Clear any leftover per-request override from a failed test.
         token = getattr(self, "_override_token", None)
         if token is not None:
@@ -7469,3 +7473,270 @@ class AgreementCheckTests(unittest.TestCase):
         timed = self.post_photo(**self.BASE).get_json()
         self.assertEqual(timed.get("reason"), "timeout")
         self.assertEqual(timed["meta"]["agreement_check"]["outcome"], "not_applied_model_failed")
+
+
+# --- FF-41 widened look-alike hints (attempted change): FINFINDR_TRAIT_HINTS_WIDE, default OFF ---
+WIDE_ONLY_PHRASES = (
+    "a broadly convex front margin of the head with a prominent central indentation",
+    "one pair of large scales between the eyes",
+    "a mouth at the very front of a wide head",
+    "a rear nostril that is only a raised rim",
+    "a third dorsal spine that is the longest",
+    "no spines on top of the tail base",
+    "a forked tail fin with a long central filament",
+)
+WIDE_SPECIES_NAMES = (
+    "Sphyrna lewini", "Chelonia mydas", "Mobula birostris", "Gymnothorax castaneus",
+    "Mycteroperca rosacea", "Diodon holocanthus", "Fistularia commersonii", "Aulostomus chinensis",
+)
+
+
+class TraitHintsWideTests(unittest.TestCase):
+    """Widened FF-41: flag-off prompts are byte-identical to the base (gold captured from tree 68daf66d before this change)."""
+
+    GOLD_DIR = TraitHintsTests.GOLD_DIR
+    SAMPLE_SPECIES = TraitHintsTests.SAMPLE_SPECIES
+    CASES = TraitHintsTests.CASES
+
+    def setUp(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+
+    def tearDown(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+        token = getattr(self, "_override_token", None)
+        if token is not None:
+            finfindr_server._EVAL_OVERRIDES.reset(token)
+            self._override_token = None
+
+    def _gold(self, name):
+        return (self.GOLD_DIR / f"{name}.txt").read_text(encoding="utf-8")
+
+    def _prompt(self, locality, lookalikes, lat, lng):
+        return finfindr_server.assemble_prompt(locality, self.SAMPLE_SPECIES, lookalikes, lat, lng)
+
+    def test_flag_is_off_by_default_hidden_from_the_snapshot_and_in_the_allowlist(self):
+        self.assertFalse(finfindr_server.trait_hints_wide_enabled())
+        self.assertNotIn("TRAIT_HINTS_WIDE", finfindr_server.flags_snapshot())
+        self.assertIn("TRAIT_HINTS_WIDE", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("TRAIT_HINTS_WIDE=1")
+        self.assertFalse(error)
+        self.assertEqual(flags, {"FINFINDR_TRAIT_HINTS_WIDE": True})
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self.assertTrue(finfindr_server.trait_hints_wide_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS_WIDE"], True)
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "0"
+        self.assertFalse(finfindr_server.trait_hints_wide_enabled())
+        self.assertNotIn("TRAIT_HINTS_WIDE", finfindr_server.flags_snapshot())
+
+    def test_flag_off_prompts_are_byte_identical_to_the_base(self):
+        for env in (None, "0", "off"):
+            if env is None:
+                os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+            else:
+                os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = env
+            try:
+                for name, locality, lookalikes, lat, lng in self.CASES:
+                    got = self._prompt(locality, lookalikes, lat, lng)
+                    self.assertEqual(got, self._gold(name), f"{name} env={env}")
+                    for phrase in WIDE_ONLY_PHRASES:
+                        self.assertNotIn(phrase, got, f"{name} env={env} leaked {phrase}")
+            finally:
+                os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+        self.assertIs(finfindr_server.cortez_identify_lookalike_lines(), finfindr_server.CORTEZ_LOOKALIKE_LINES)
+
+    def test_flag_off_with_old_trait_hints_on_is_unchanged_from_ff41(self):
+        """WIDE off + TRAIT_HINTS on: exactly the earlier FF-41 list (no widened lines)."""
+        os.environ["FINFINDR_TRAIT_HINTS"] = "1"
+        lines = finfindr_server.cortez_identify_lookalike_lines()
+        self.assertEqual(lines[-len(finfindr_server.CORTEZ_TRAIT_HINT_EXTRA_LINES):], finfindr_server.CORTEZ_TRAIT_HINT_EXTRA_LINES)
+        for phrase in WIDE_ONLY_PHRASES:
+            self.assertNotIn(phrase, "\n".join(lines))
+
+    def test_flag_on_adds_the_widened_lines_only_in_the_cortez_look_alike_block(self):
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        old_block = "\n".join(finfindr_server.CORTEZ_LOOKALIKE_LINES)
+        wide = finfindr_server.cortez_identify_lookalike_lines()
+        # existing FF-41 content comes first and unchanged, widened lines are appended last
+        os.environ["FINFINDR_TRAIT_HINTS"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "0"
+        ff41 = finfindr_server.cortez_identify_lookalike_lines()
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self.assertEqual(wide, (*ff41, *finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES))
+        self.assertEqual(len(finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES), 7)
+        self.assertEqual(len(set(wide)), len(wide))  # no duplicates, also with both flags on
+        os.environ.pop("FINFINDR_TRAIT_HINTS", None)
+        new_block = "\n".join(wide)
+        for name, locality, lookalikes, lat, lng in self.CASES:
+            got = self._prompt(locality, lookalikes, lat, lng)
+            gold = self._gold(name)
+            if lookalikes:
+                self.assertEqual(got, gold.replace(old_block, new_block, 1), name)
+                for phrase in WIDE_ONLY_PHRASES:
+                    self.assertIn(phrase, got, f"{name} missing {phrase}")
+                for sci in WIDE_SPECIES_NAMES:
+                    self.assertIn(sci, got, f"{name} missing {sci}")
+                marker = "\n\nSpecies recorded in this area, as a hint."
+                self.assertEqual(got[got.find(marker):], gold[gold.find(marker):], name)
+                self.assertTrue(got.startswith(gold[: gold.find("Regional look-alikes")]))
+            else:
+                self.assertEqual(got, gold, name)
+                for phrase in WIDE_ONLY_PHRASES:
+                    self.assertNotIn(phrase, got, f"{name} leaked {phrase}")
+
+    def test_hint_text_has_no_certainty_words_and_stays_morphology_only(self):
+        text = "\n".join(finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES).lower()
+        for word in ("confident", "certain", "high confidence", "definitely", "always", "never"):
+            self.assertNotIn(word, text)
+        for line in finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES:
+            self.assertTrue(line.startswith("- "))
+            self.assertEqual(line.count("\n"), 0)
+
+    def test_eval_override_turns_it_on_for_one_request_and_snapshot_stays_env(self):
+        self._override_token = finfindr_server._EVAL_OVERRIDES.set(
+            {"flags": {"FINFINDR_TRAIT_HINTS_WIDE": True}, "job_id": "ff41w-test"}
+        )
+        try:
+            self.assertTrue(finfindr_server.trait_hints_wide_enabled())
+            meta = finfindr_server._eval_override_meta()
+            self.assertIs(meta["flags"]["TRAIT_HINTS_WIDE"], True)
+            self.assertNotIn("TRAIT_HINTS_WIDE", finfindr_server.flags_snapshot())
+            self.assertIn("Sphyrna lewini", self._prompt("Sea of Cortez / La Paz", True, 24.15, -110.30))
+            self.assertNotIn("Sphyrna lewini", self._prompt("Caribbean Sea", False, 18.0, -66.0))
+        finally:
+            finfindr_server._EVAL_OVERRIDES.reset(self._override_token)
+            self._override_token = None
+        self.assertFalse(finfindr_server.trait_hints_wide_enabled())
+        self.assertEqual(self._prompt("Sea of Cortez / La Paz", True, 24.15, -110.30), self._gold("cortez_gps"))
+
+    def test_request_zero_beats_env_one(self):
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self._override_token = finfindr_server._EVAL_OVERRIDES.set(
+            {"flags": {"FINFINDR_TRAIT_HINTS_WIDE": False}, "job_id": "ff41w-test"}
+        )
+        try:
+            self.assertFalse(finfindr_server.trait_hints_wide_enabled())
+            self.assertEqual(self._prompt("Sea of Cortez / La Paz", True, 24.15, -110.30), self._gold("cortez_gps"))
+        finally:
+            finfindr_server._EVAL_OVERRIDES.reset(self._override_token)
+            self._override_token = None
+
+
+class TraitHintsWideRequestTests(TraitHintsRequestTests):
+    """HTTP path for the widened flag. Reuses the FF-41 request helpers; the inherited FF-41 tests are skipped here."""
+
+    # Only the tests defined below run for this class.
+    for _name in [n for n in dir(TraitHintsRequestTests) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def setUp(self):
+        TraitHintsRequestTests.setUp(self)
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+
+    def tearDown(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+        TraitHintsRequestTests.tearDown(self)
+
+    def test_eval_header_sets_widened_hints_and_records_override(self):
+        self._enable_override()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(headers=self._eval_headers("TRAIT_HINTS_WIDE=1"))
+        self.assertEqual(body["meta"]["eval_override"]["used"], True)
+        self.assertIs(body["meta"]["eval_override"]["flags"]["TRAIT_HINTS_WIDE"], True)
+        self.assertNotIn("TRAIT_HINTS_WIDE", body["meta"]["flags"])
+        prompt = self._first_prompt()
+        for phrase in WIDE_ONLY_PHRASES + self.HINT_ONLY_PHRASES:
+            self.assertIn(phrase, prompt)
+        # Every prompt that carries the widened lines is a first identify prompt (the paired models send the same one).
+        carrying = [text for text in self.captured["model_prompts"] if "a rear nostril that is only a raised rim" in text]
+        self.assertTrue(carrying)
+        for text in carrying:
+            self.assertTrue(text.startswith("You are a marine biologist"))
+            self.assertEqual(text, carrying[0])
+        others = [text for text in self.captured["model_prompts"] if text not in carrying]
+        for text in others:
+            self.assertFalse(text.startswith("You are a marine biologist"), "a later prompt differs from the first identify prompt")
+
+    def test_eval_header_zero_and_unset_leave_the_prompt_without_widened_hints(self):
+        self._enable_override()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(headers=self._eval_headers("TRAIT_HINTS_WIDE=0"))
+        self.assertIs(body["meta"]["eval_override"]["flags"]["TRAIT_HINTS_WIDE"], False)
+        self.assertNotIn("TRAIT_HINTS_WIDE", body["meta"]["flags"])
+        for phrase in WIDE_ONLY_PHRASES:
+            self.assertNotIn(phrase, self._first_prompt())
+        self.captured["model_prompts"] = []
+        self._json(headers=self._eval_headers(""))
+        for phrase in WIDE_ONLY_PHRASES:
+            self.assertNotIn(phrase, self._first_prompt())
+
+    def test_env_flag_is_recorded_in_meta_flags_and_caribbean_is_unaffected(self):
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        body = self._json(region="caribbean", lat="18.0", lng="-66.0")
+        self.assertIs(body["meta"]["flags"]["TRAIT_HINTS_WIDE"], True)
+        self.assertNotIn("eval_override", body["meta"])
+        prompt = self._first_prompt()
+        self.assertIn("Caribbean Sea", prompt)
+        for phrase in WIDE_ONLY_PHRASES:
+            self.assertNotIn(phrase, prompt)
+
+    def test_answer_fields_are_unchanged_by_the_flag_for_the_same_model_reply(self):
+        """The hint only changes the prompt text. With the same mocked reply the answer, certainty and candidates are equal."""
+        self._enable_override()
+        os.environ["FINFINDR_INSTRUMENT"] = "1"
+        self.captured["model_text"] = self.GULL_TEXT
+        off = self._json(headers=self._eval_headers("TRAIT_HINTS_WIDE=0"))
+        self.captured["model_prompts"] = []
+        on = self._json(headers=self._eval_headers("TRAIT_HINTS_WIDE=1"))
+        for key in ("certainty", "candidates", "scientific_name", "common_name", "group", "photo_quality"):
+            self.assertEqual(off.get(key), on.get(key), key)
+        self.assertEqual(sorted(off), sorted(on))
+
+    def test_header_with_token_missing_or_wrong_is_refused_and_leaves_hints_off(self):
+        self._enable_override()
+        self.captured["model_text"] = self.GULL_TEXT
+        response = self._post(headers=self._eval_headers("TRAIT_HINTS_WIDE=1", token="bad-token"))
+        self.assertNotIn("bad-token", response.get_data(as_text=True))
+        for text in self.captured.get("model_prompts") or []:
+            for phrase in WIDE_ONLY_PHRASES:
+                self.assertNotIn(phrase, text)
+
+
+class TraitHintsWideFlagOffBodyTests(unittest.TestCase):
+    """Flag-off response bodies match the FF-52 golden (built from the base tree), with the widened flag unset, 0 and off."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+
+    def tearDown(self):
+        os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+        IdentifyTests.tearDown(self)
+
+    def _check_flag_off(self, env):
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        if env is not None:
+            os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = env
+        current = ff52_flag_off_scenarios(self)
+        self.assertEqual(set(current), set(golden))
+        for name in golden:
+            self.assertEqual(
+                json.dumps(current[name], sort_keys=True), json.dumps(golden[name], sort_keys=True), f"{name} env={env}",
+            )
+
+    def test_flag_unset_bodies_are_byte_identical_to_the_base_golden(self):
+        self._check_flag_off(None)
+
+    def test_flag_zero_bodies_are_byte_identical_to_the_base_golden(self):
+        self._check_flag_off("0")
+
+    def test_flag_off_word_bodies_are_byte_identical_to_the_base_golden(self):
+        self._check_flag_off("off")
