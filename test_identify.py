@@ -6155,7 +6155,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -8535,3 +8535,459 @@ class CombinedFlagGoldenTests(unittest.TestCase):
             self.assertIs(flag_value, True, i)
             self.assertNotEqual((on or {}).get("reason"), "not_marine", i)
             self.assertEqual(json.dumps(on_stripped["body"], sort_keys=True), json.dumps(off, sort_keys=True), i)
+
+# --- FF-47 (attempted change): Anthropic provider behind FINFINDR_ANTHROPIC (default OFF) ---
+FF47_GOLDEN = Path(__file__).resolve().parent / "testdata" / "ff47_flag_off_golden.json"
+FF47_FAKE_KEY = "fake-anthropic-key-for-tests-only"
+
+
+def ff47_payload_digest(posts):
+    """Sorted (url host, sha256 of the exact JSON body sent) per model POST. Order-free for parallel calls."""
+    import hashlib as _hashlib
+    out = []
+    for item in posts or []:
+        body = json.dumps(item.get("json"), sort_keys=True)
+        out.append([str(item.get("url") or ""), _hashlib.sha256(body.encode("utf-8")).hexdigest()])
+    return sorted(out)
+
+
+def ff47_flag_off_scenarios(tc):
+    """Flag-off bodies plus the exact request bodies sent to the model.
+
+    Runs the FF-52 scenarios (bodies normalized with ff52_normalize) and adds the
+    agreement-check-on path. Also run against the base tree (37f05414) to build the golden.
+    """
+    out = {}
+    base = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+    def run(name, text, fields, env=None, prep=None):
+        for key, val in (env or {}).items():
+            os.environ[key] = val
+        try:
+            tc.captured.pop("calls", None)
+            tc.captured["all_posts"] = []
+            tc.captured["model_text"] = text
+            if prep:
+                prep()
+            body = tc.post_photo(**fields).get_json()
+            out[name] = {
+                "body": ff52_normalize(body),
+                "model_calls": len(tc.captured.get("calls") or []),
+                "posts": ff47_payload_digest(tc.captured.get("all_posts")),
+            }
+        finally:
+            for key in (env or {}):
+                os.environ.pop(key, None)
+            tc.fail_timeout.clear()
+            tc.inat_handler = None
+            tc.captured.pop("verify_text", None)
+            tc.captured.pop("echo_text", None)
+
+    run("likely_crab", FF52_GRAPSUS, base)
+    run("unsure_low", FF52_LOW, base)
+    run("land_dog_on", FF52_GOOD_DOG, base, env={"FINFINDR_LAND_NOT_MARINE": "1"})
+    run("land_poor_dog_on", FF52_POOR_DOG, base, env={"FINFINDR_LAND_NOT_MARINE": "1"})
+    run("unusable", FF52_UNUSABLE, base)
+    run("model_timeout", FF52_GRAPSUS, base, prep=lambda: tc.fail_timeout.add("grok-4.7"))
+    paired = {key: val for key, val in base.items() if key != "model"}
+    run("paired_one_model_timeout", FF52_GRAPSUS, paired, prep=lambda: tc.fail_timeout.add("grok-4.7"))
+    run("paired_likely", FF52_GRAPSUS, paired)
+    run("explicit_env_zero", FF52_GRAPSUS, base, env={"FINFINDR_ANTHROPIC": "0", "FINFINDR_CLAUDE_MODEL": "claude-opus-5-5"})
+
+    def agree():
+        tc.captured["echo_text"] = FF52_GRAPSUS
+
+    run("agreement_on_agree", FF52_GRAPSUS, base, env={"FINFINDR_AGREEMENT_CHECK": "1"}, prep=agree)
+
+    def verified():
+        tc.inat_handler = tc._taxon_photos
+        tc.captured["verify_text"] = FF52_TANG_VERIFY
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+
+    run("paired_verified_confident", FF52_TANG, {"lat": "24.2", "lng": "-110.3"}, prep=verified)
+    return out
+
+
+class Ff47GoldenBase(unittest.TestCase):
+    """AgreementCheckTests' fakes (not its tests), plus the URL of every model POST (for the golden digest)."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+
+    def fake_post(self, url, json=None, **kwargs):
+        try:
+            return AgreementCheckTests.fake_post(self, url, json=json, **kwargs)
+        finally:
+            with self._calls_lock:  # match by identity: paired calls run in parallel
+                for item in self.captured.get("all_posts") or []:
+                    if item.get("json") is json and "url" not in item:
+                        item["url"] = url
+
+    def tearDown(self):
+        for name in (
+            "FINFINDR_ANTHROPIC", "FINFINDR_CLAUDE_MODEL", "ANTHROPIC_API_KEY", "FINFINDR_ANTHROPIC_SPEND_CAP_USD",
+            "FINFINDR_ANTHROPIC_RUN_ID", "FINFINDR_ANTHROPIC_MAX_TOKENS", "FINFINDR_ANTHROPIC_VERSION",
+        ):
+            os.environ.pop(name, None)
+        AgreementCheckTests.tearDown(self)
+
+
+class AnthropicFlagOffGoldenTests(Ff47GoldenBase):
+    def test_ff47_flag_off_bodies_and_requests_are_byte_identical_to_the_base_tree(self):
+        """Golden built offline by running ff47_flag_off_scenarios on the base tree 37f05414 (same output as on 68daf66d)."""
+        golden = json.loads(FF47_GOLDEN.read_text(encoding="utf-8"))
+        os.environ[finfindr_server.ANTHROPIC_KEY_ENV] = FF47_FAKE_KEY  # a key alone must change nothing
+        current = ff47_flag_off_scenarios(self)
+        self.assertEqual(set(current), set(golden))
+        for name in golden:
+            self.assertEqual(
+                json.dumps(current[name], sort_keys=True), json.dumps(golden[name], sort_keys=True), name,
+            )
+            for url, _digest in current[name]["posts"]:
+                self.assertNotIn("anthropic", url, name)
+        self.assertFalse(os.path.exists(finfindr_server._anthropic_ledger_path()))
+
+
+class AnthropicProviderTests(Ff47GoldenBase):
+    """FF-47. Claude as the identification provider. Mocked HTTP only; nothing reaches Anthropic."""
+
+    BASE = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+    def fake_post(self, url, json=None, **kwargs):
+        if url != finfindr_server.ANTHROPIC_URL:
+            with self._calls_lock:
+                self.captured.setdefault("xai_posts", []).append({"url": url, "json": json})
+            return Ff47GoldenBase.fake_post(self, url, json=json, **kwargs)
+        echo_var = getattr(finfindr_server, "_AGREEMENT_ECHO", None)
+        with self._calls_lock:
+            self.captured.setdefault("claude_posts", []).append({
+                "url": url, "json": json, "headers": dict(kwargs.get("headers") or {}),
+                "timeout": kwargs.get("timeout"), "echo": bool(echo_var is not None and echo_var.get()),
+            })
+        queue = self.captured.get("claude_status_queue")
+        if queue:
+            status = queue.pop(0)
+            if status == "timeout":
+                raise requests.Timeout("claude slow")
+            if status != 200:
+                return FakeResponse({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}, status=status)
+        text = self.captured.get("claude_text", FF52_GRAPSUS)
+        payload = {
+            "id": "msg_test01",
+            "type": "message",
+            "role": "assistant",
+            "model": (json or {}).get("model"),
+            "content": [
+                {"type": "thinking", "thinking": "Scientific name: Eriphia squamata (a discarded thought)"},
+                {"type": "text", "text": text},
+            ],
+            "stop_reason": "end_turn",
+            "usage": self.captured.get("claude_usage", {"input_tokens": 5000, "output_tokens": 4000}),
+        }
+        return FakeResponse(payload)
+
+    def _on_env(self, key=True):
+        os.environ["FINFINDR_ANTHROPIC"] = "1"
+        if key:
+            os.environ[finfindr_server.ANTHROPIC_KEY_ENV] = FF47_FAKE_KEY
+
+    def _claude(self):
+        return self.captured.get("claude_posts") or []
+
+    def _xai(self):
+        return self.captured.get("xai_posts") or []
+
+    def _assert_fail_safe(self, body):
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body.get("candidates") or [], [])
+        self.assertNotIn("confident", json.dumps(body.get("certainty")))
+
+    # --- plumbing ----------------------------------------------------------------------------
+
+    def test_ff47_flag_is_off_by_default_and_allowed_in_the_eval_header(self):
+        os.environ.pop("FINFINDR_ANTHROPIC", None)
+        self.assertFalse(finfindr_server.anthropic_enabled())
+        self.assertNotIn("ANTHROPIC", finfindr_server.flags_snapshot())
+        self.assertNotIn("CLAUDE_MODEL", finfindr_server.flags_snapshot())
+        self.assertIn("ANTHROPIC", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("ANTHROPIC=1,LAND_NOT_MARINE=1")
+        self.assertEqual(error, "")
+        self.assertEqual(flags, {"FINFINDR_ANTHROPIC": True, "FINFINDR_LAND_NOT_MARINE": True})
+        for bad in ("ANTHROPIC=2", "CLAUDE_MODEL=1", "ANTHROPIC_API_KEY=1", "PROVIDER=1"):
+            self.assertIsNone(finfindr_server.parse_eval_flags(bad)[0], bad)
+
+    def test_ff47_flag_off_makes_no_claude_call_even_with_a_key(self):
+        os.environ[finfindr_server.ANTHROPIC_KEY_ENV] = FF47_FAKE_KEY
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "claude-opus-5-5"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._claude(), [])
+        self.assertEqual(len(self._xai()), 1)
+        self.assertNotIn("anthropic", body["meta"])
+        self.assertNotIn("ANTHROPIC", body["meta"]["flags"])
+
+    def test_ff47_model_selection_by_env(self):
+        self.assertEqual(finfindr_server.anthropic_model_for_call(), "claude-sonnet-5-5")
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "claude-opus-5-5"
+        self.assertEqual(finfindr_server.anthropic_model_for_call(), "claude-opus-5-5")
+        self.assertTrue(finfindr_server.anthropic_model_allowed("claude-opus-5-5"))
+        self.assertTrue(finfindr_server.anthropic_model_allowed("claude-sonnet-5-5"))
+        self.assertFalse(finfindr_server.anthropic_model_allowed("claude-fable-5-2"))
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "bad model; rm"
+        self.assertFalse(finfindr_server.anthropic_model_allowed(finfindr_server.anthropic_model_for_call()))
+
+    # --- request format ---------------------------------------------------------------------
+
+    def test_ff47_on_sends_one_claude_call_with_image_then_the_unchanged_prompt(self):
+        off = self.post_photo(**self.BASE).get_json()
+        xai_prompt = next(
+            part["text"] for part in self._xai()[0]["json"]["input"][0]["content"] if part["type"] == "input_text"
+        )
+        self.captured["xai_posts"] = []
+        self._on_env()
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._xai(), [])
+        self.assertEqual(len(self._claude()), 1)
+        call = self._claude()[0]
+        self.assertEqual(call["url"], "https://api.anthropic.com/v1/messages")
+        sent = call["json"]
+        self.assertEqual(sent["model"], "claude-sonnet-5-5")
+        self.assertEqual(sent["max_tokens"], 16384)
+        self.assertNotIn("temperature", sent)
+        self.assertNotIn("seed", sent)
+        self.assertNotIn("system", sent)
+        content = sent["messages"][0]["content"]
+        self.assertEqual(sent["messages"][0]["role"], "user")
+        self.assertEqual(content[0]["type"], "image")
+        self.assertEqual(content[0]["source"]["type"], "base64")
+        self.assertEqual(content[0]["source"]["media_type"], "image/jpeg")
+        base64.b64decode(content[0]["source"]["data"])
+        self.assertEqual(content[-1], {"type": "text", "text": xai_prompt})
+        self.assertEqual(call["headers"].get("x-api-key"), FF47_FAKE_KEY)
+        self.assertEqual(call["headers"].get("anthropic-version"), "2026-10-21")
+        self.assertNotIn("Authorization", call["headers"])
+        self.assertEqual(body["certainty"], off["certainty"])
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Grapsus grapsus")
+        self.assertEqual(body["meta"]["models_run"], ["claude-sonnet-5-5"])
+        self.assertEqual(body["meta"]["model"], "claude-sonnet-5-5")
+        self.assertIs(body["meta"]["flags"]["ANTHROPIC"], True)
+        self.assertEqual(body["meta"]["flags"]["CLAUDE_MODEL"], "claude-sonnet-5-5")
+        meta = body["meta"]["anthropic"]
+        self.assertEqual(meta["model"], "claude-sonnet-5-5")
+        self.assertIs(meta["key_present"], True)
+        self.assertNotIn(FF47_FAKE_KEY, json.dumps(body))
+
+    def test_ff47_thinking_blocks_are_ignored_and_usage_is_recorded(self):
+        self._on_env()
+        body = self.post_photo(**self.BASE).get_json()
+        reply = body["meta"]["model_candidates"]["claude-sonnet-5-5"]["reply"]
+        self.assertNotIn("discarded thought", reply)
+        self.assertNotIn("Eriphia squamata (a discarded", json.dumps(body))
+        timing = [t for t in body["meta"]["call_timing"] if t["role"] == "identify"][0]
+        self.assertEqual((timing["prompt_tokens"], timing["completion_tokens"]), (5000, 4000))
+        self.assertEqual(timing["request_id"], "msg_test01")
+        self.assertEqual(body["meta"]["prompt_tokens"], 5000)
+
+    def test_ff47_opus_by_env(self):
+        self._on_env()
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "claude-opus-5-5"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._claude()[0]["json"]["model"], "claude-opus-5-5")
+        self.assertEqual(body["meta"]["models_run"], ["claude-opus-5-5"])
+
+    def test_ff47_paired_default_models_collapse_to_one_claude_call(self):
+        self._on_env()
+        paired = {key: val for key, val in self.BASE.items() if key != "model"}
+        paired["models"] = "grok-4,grok-4.7"
+        body = self.post_photo(**paired).get_json()
+        self.assertEqual(len(self._claude()), 1)
+        self.assertEqual(self._xai(), [])
+        self.assertEqual(body["meta"]["models_run"], ["claude-sonnet-5-5"])
+
+    def test_ff47_eval_header_turns_it_on_for_one_request_only(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = FF34_TOKEN
+        os.environ[finfindr_server.ANTHROPIC_KEY_ENV] = FF47_FAKE_KEY
+        data = {"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")}
+        data.update(self.BASE)
+        with self.assertLogs("finfindr_server", level="DEBUG") as logs:
+            on = self.client.post(
+                "/identify", data=data, content_type="multipart/form-data",
+                headers={"X-FinFindr-Eval-Token": FF34_TOKEN, "X-FinFindr-Eval-Flags": "ANTHROPIC=1"},
+            ).get_json()
+        self.assertEqual(len(self._claude()), 1)
+        self.assertEqual(self._xai(), [])
+        self.assertIs(on["meta"]["eval_override"]["flags"]["ANTHROPIC"], True)
+        self.assertNotIn("ANTHROPIC", on["meta"]["flags"])  # meta.flags is the environment
+        self.assertIn("anthropic", on["meta"])
+        joined = "\n".join(logs.output)
+        self.assertNotIn(FF47_FAKE_KEY, joined)
+        self.assertNotIn(FF34_TOKEN, joined)
+        self.assertNotIn(FF47_FAKE_KEY, json.dumps(on))
+        off = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(len(self._claude()), 1)
+        self.assertEqual(len(self._xai()), 1)
+        self.assertNotIn("anthropic", off["meta"])
+
+    # --- fail safe --------------------------------------------------------------------------
+
+    def test_ff47_missing_key_is_unsure_with_no_http_call(self):
+        self._on_env(key=False)
+        os.environ.pop(finfindr_server.ANTHROPIC_KEY_ENV, None)
+        self.captured["claude_text"] = FF52_GRAPSUS  # would be a named answer if it were ever sent
+        response = self.post_photo(**self.BASE)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self._assert_fail_safe(body)
+        self.assertEqual(self._claude(), [])
+        self.assertEqual(self._xai(), [])
+        self.assertIs(body["meta"]["anthropic"]["key_present"], False)
+        attempts = body["meta"]["attempts"]
+        self.assertEqual(attempts[0]["error"], "no_api_key")
+
+    def test_ff47_model_outside_the_allowlist_is_unsure_with_no_http_call(self):
+        self._on_env()
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "claude-fable-5-2"
+        body = self.post_photo(**self.BASE).get_json()
+        self._assert_fail_safe(body)
+        self.assertEqual(self._claude(), [])
+        self.assertEqual(body["meta"]["attempts"][0]["error"], "model_not_allowed")
+
+    def test_ff47_http_errors_and_timeouts_are_unsure_never_a_502(self):
+        self._on_env()
+        for status in (400, 401, 403, 404, 500):
+            self.captured["claude_status_queue"] = [status]
+            response = self.post_photo(**self.BASE)
+            self.assertEqual(response.status_code, 200, status)
+            self._assert_fail_safe(response.get_json())
+        self.captured["claude_status_queue"] = ["timeout"]
+        body = self.post_photo(**self.BASE).get_json()
+        self._assert_fail_safe(body)
+        self.assertEqual(body.get("reason"), "timeout")
+
+    def test_ff47_overloaded_and_rate_limit_are_retried(self):
+        self._on_env()
+        self.captured["claude_status_queue"] = [529, 429]
+        with patch("finfindr_server.time.sleep"):
+            body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(len(self._claude()), 3)
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Grapsus grapsus")
+        self.captured["claude_posts"] = []
+        self.captured["claude_status_queue"] = [429, 429, 429]
+        with patch("finfindr_server.time.sleep"):
+            body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(len(self._claude()), 3)
+        self._assert_fail_safe(body)
+
+    def test_ff47_empty_text_reply_is_unsure(self):
+        self._on_env()
+        self.captured["claude_text"] = ""
+        body = self.post_photo(**self.BASE).get_json()
+        self._assert_fail_safe(body)
+        self.assertEqual(body["meta"]["attempts"][0]["error"], "empty_reply")
+
+    # --- spend cap --------------------------------------------------------------------------
+
+    def test_ff47_spend_ledger_counts_real_usage(self):
+        self._on_env()
+        os.environ["FINFINDR_ANTHROPIC_RUN_ID"] = "t1"
+        self.post_photo(**self.BASE)
+        self.post_photo(**self.BASE)
+        # Sonnet 5.5: 5,000 in x $2/M + 4,000 out x $10/M = $0.05 per call.
+        self.assertAlmostEqual(finfindr_server.anthropic_spent_usd(), 0.10, places=6)
+        os.environ["FINFINDR_CLAUDE_MODEL"] = "claude-opus-5-5"
+        self.post_photo(**self.BASE)
+        self.assertAlmostEqual(finfindr_server.anthropic_spent_usd(), 0.20, places=6)
+        os.environ["FINFINDR_ANTHROPIC_RUN_ID"] = "t2"
+        self.assertEqual(finfindr_server.anthropic_spent_usd(), 0.0)
+
+    def test_ff47_spend_cap_refuses_before_sending(self):
+        self._on_env()
+        os.environ["FINFINDR_ANTHROPIC_RUN_ID"] = "cap"
+        os.environ["FINFINDR_ANTHROPIC_MAX_TOKENS"] = "1024"
+        # Worst case per Sonnet call here is a bit over $0.01 (estimated input + 1,024 output tokens).
+        os.environ["FINFINDR_ANTHROPIC_SPEND_CAP_USD"] = "0.01"
+        body = self.post_photo(**self.BASE).get_json()
+        self._assert_fail_safe(body)
+        self.assertEqual(self._claude(), [])
+        self.assertEqual(body["meta"]["attempts"][0]["error"], "spend_cap")
+        os.environ["FINFINDR_ANTHROPIC_SPEND_CAP_USD"] = "0.06"
+        first = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(first["candidates"][0]["scientific_name"], "Grapsus grapsus")
+        self.assertEqual(len(self._claude()), 1)
+        second = self.post_photo(**self.BASE).get_json()  # $0.05 spent + the >$0.01 hold > $0.06: refused
+        self.assertEqual(len(self._claude()), 1, second.get("meta", {}).get("anthropic"))
+        self._assert_fail_safe(second)
+        self.assertEqual(second["meta"]["attempts"][0]["error"], "spend_cap")
+        self.assertAlmostEqual(finfindr_server.anthropic_spent_usd(), 0.05, places=6)
+
+    def test_ff47_spend_cap_never_above_twenty_dollars(self):
+        os.environ["FINFINDR_ANTHROPIC_SPEND_CAP_USD"] = "500"
+        self.assertEqual(finfindr_server.anthropic_spend_cap_usd(), 20.0)
+        os.environ["FINFINDR_ANTHROPIC_SPEND_CAP_USD"] = "nan"
+        self.assertEqual(finfindr_server.anthropic_spend_cap_usd(), 19.0)
+        os.environ["FINFINDR_ANTHROPIC_SPEND_CAP_USD"] = "-3"
+        self.assertEqual(finfindr_server.anthropic_spend_cap_usd(), 0.0)
+        os.environ.pop("FINFINDR_ANTHROPIC_SPEND_CAP_USD")
+        self.assertEqual(finfindr_server.anthropic_spend_cap_usd(), 19.0)
+
+    def test_ff47_timeout_is_charged_at_worst_case(self):
+        self._on_env()
+        os.environ["FINFINDR_ANTHROPIC_RUN_ID"] = "to"
+        self.captured["claude_status_queue"] = ["timeout"]
+        self.post_photo(**self.BASE)
+        self.assertGreater(finfindr_server.anthropic_spent_usd(), 0.16)  # >= 16,384 output x $10/M
+
+    def test_ff47_visual_token_rule(self):
+        self.assertEqual(finfindr_server._anthropic_visual_tokens(jpeg_bytes(375, 500)), 252)
+        self.assertEqual(finfindr_server._anthropic_visual_tokens(jpeg_bytes(1024, 768)), 1036)
+
+    # --- interactions -----------------------------------------------------------------------
+
+    def test_ff47_cache_never_replays_a_grok_answer_as_claude(self):
+        os.environ["FINFINDR_MODEL_CACHE"] = "1"
+        self.post_photo(**self.BASE)
+        self.assertEqual(len(self._xai()), 1)
+        self._on_env()
+        self.post_photo(**self.BASE)
+        self.assertEqual(len(self._claude()), 1)
+        os.environ.pop("FINFINDR_ANTHROPIC")
+        self.post_photo(**self.BASE)
+        self.assertEqual(len(self._xai()), 1)  # grok answer still cached, no second xAI call
+        a = finfindr_server._model_cache_key(b"x", "p", "claude-sonnet-5-5", None)
+        b = finfindr_server._model_cache_key(b"x", "p", finfindr_server.ANTHROPIC_CACHE_PREFIX + "claude-sonnet-5-5", None)
+        self.assertNotEqual(a, b)
+
+    def test_ff47_with_agreement_check_both_calls_go_to_claude(self):
+        self._on_env()
+        os.environ["FINFINDR_AGREEMENT_CHECK"] = "1"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._xai(), [])
+        self.assertEqual(len(self._claude()), 2)
+        self.assertEqual(sorted(c["echo"] for c in self._claude()), [False, True])
+        self.assertEqual(body["meta"]["agreement_check"]["outcome"], "agree")
+        self.assertEqual(body["meta"]["agreement_check"]["model"], "claude-sonnet-5-5")
+
+    def test_ff47_land_rule_still_fires_on_the_claude_path(self):
+        self._on_env()
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        self.captured["claude_text"] = FF52_GOOD_DOG
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(body.get("reason"), "not_marine")
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertIs(body["meta"]["land_rule"]["fired"], True)
+        self.assertEqual(self._xai(), [])
+
+    def test_ff47_reference_images_map_to_anthropic_blocks(self):
+        self.assertEqual(
+            finfindr_server._anthropic_image_block("https://static.inaturalist.org/photos/1/medium.jpg"),
+            {"type": "image", "source": {"type": "url", "url": "https://static.inaturalist.org/photos/1/medium.jpg"}},
+        )
+        self.assertEqual(
+            finfindr_server._anthropic_image_block("data:image/png;base64,QUJD")["source"],
+            {"type": "base64", "media_type": "image/png", "data": "QUJD"},
+        )
+        self.assertIsNone(finfindr_server._anthropic_image_block("http://insecure.example/x.jpg"))
+        self.assertIsNone(finfindr_server._anthropic_image_block(""))

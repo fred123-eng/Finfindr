@@ -3335,7 +3335,12 @@ def configured_models(requested=None, debug=False, models_field=None):
     XAI_MODELS defaults to grok-4,grok-4.7. They run together. XAI_MODEL, or a
     debug form value, runs that one model instead. With debug=1, `models` is a
     comma-separated alias for that switch. XAI_FALLBACK_AFTER is unused.
+
+    FF-47: with the Anthropic provider flag on, exactly one Claude model runs
+    (FINFINDR_CLAUDE_MODEL); the grok-4 / grok-4.7 pair and any debug model are not used.
     """
+    if anthropic_enabled():
+        return [anthropic_model_for_call()]
     if debug:
         chosen = _parse_model_list(models_field)
         if chosen:
@@ -3654,6 +3659,10 @@ def _attempt_record(model, elapsed_ms, ok, error=None, timing=None):
 
 def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low", progress=None, role=""):
     """One HTTP attempt. A 429 is retried with backoff. It never becomes a 502."""
+    if anthropic_enabled():
+        return _call_anthropic_once(
+            jpeg_bytes, prompt, model, timeout, extra_images=extra_images, progress=progress, role=role,
+        )
     started = time.perf_counter()
     payload = _vision_payload(jpeg_bytes, prompt, model, extra_images, extra_detail=extra_detail)
     timing = progress if progress is not None else _new_call_timing(jpeg_bytes, model, role)
@@ -3747,6 +3756,386 @@ def _call_vision_model_once(jpeg_bytes, prompt, model, timeout, api_key, extra_i
     return finish({"ok": True, "retryable": False, "model": model, "ms": elapsed, "data": data, "status": 200})
 
 
+# --- FF-47 (attempted change, default OFF): Anthropic Claude as the identification provider ---
+# FINFINDR_ANTHROPIC=1, or ANTHROPIC=1 in the X-FinFindr-Eval-Flags header of an authorised
+# eval request, sends every model call of that request to one Claude model through the
+# Anthropic Messages API instead of xAI. The prompt text is unchanged. Off means nothing here
+# runs: no key is read, no ledger is touched, and the request is byte-identical to the base.
+# The key is read from ANTHROPIC_API_KEY at call time only. It is never logged, never put in
+# meta, and never sent anywhere but the x-api-key header of api.anthropic.com.
+ANTHROPIC_FLAG = "FINFINDR_ANTHROPIC"
+ANTHROPIC_MODEL_ENV = "FINFINDR_CLAUDE_MODEL"
+ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+# The version string shown in Anthropic's vision guide (fetched 3 Dec 2026). Unverified against
+# a real call; FINFINDR_ANTHROPIC_VERSION overrides it without a code change.
+ANTHROPIC_VERSION_DEFAULT = "2026-10-21"
+ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
+# USD per million tokens (input, output), Anthropic pricing page fetched 3 Dec 2026.
+ANTHROPIC_PRICES = {
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-opus-5-5": (4.0, 20.0),
+}
+ANTHROPIC_MAX_TOKENS_DEFAULT = 16384
+ANTHROPIC_SPEND_CAP_DEFAULT = 19.0
+ANTHROPIC_SPEND_CAP_CEILING = 20.0
+ANTHROPIC_CACHE_PREFIX = "anthropic:"
+# Claude 4.7+ tokenizers produce about 30% more text tokens than chars/4 suggests (pricing FAQ).
+ANTHROPIC_TEXT_TOKEN_FACTOR = 1.3
+ANTHROPIC_EXTRA_IMAGE_TOKENS = 1600
+_ANTHROPIC_LEDGER_LOCK = threading.Lock()
+_ANTHROPIC_RESERVED = {}
+_ANTHROPIC_ERROR_TYPE = re.compile(r"^[a-z_]{1,40}$")
+
+
+def anthropic_enabled():
+    """FINFINDR_ANTHROPIC=1 routes identification to Claude. Default OFF.
+
+    This is a design change (attempted change, not measured). An authorised eval request may
+    set it for one request through the eval flag header (see EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(ANTHROPIC_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(ANTHROPIC_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def anthropic_model_setting():
+    """The configured Claude model name (may be outside the allowlist; the call then refuses)."""
+    raw = (os.environ.get(ANTHROPIC_MODEL_ENV) or "").strip()
+    if not raw:
+        return ANTHROPIC_DEFAULT_MODEL
+    return raw if _safe_model_name(raw) else "claude-model-invalid"
+
+
+def anthropic_model_for_call():
+    return anthropic_model_setting()
+
+
+def anthropic_model_allowed(model):
+    return model in ANTHROPIC_PRICES
+
+
+def anthropic_version():
+    raw = (os.environ.get("FINFINDR_ANTHROPIC_VERSION") or "").strip()
+    return raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) else ANTHROPIC_VERSION_DEFAULT
+
+
+def anthropic_max_tokens():
+    raw = (os.environ.get("FINFINDR_ANTHROPIC_MAX_TOKENS") or "").strip()
+    try:
+        value = int(raw) if raw else ANTHROPIC_MAX_TOKENS_DEFAULT
+    except ValueError:
+        value = ANTHROPIC_MAX_TOKENS_DEFAULT
+    return min(32000, max(1024, value))
+
+
+def anthropic_spend_cap_usd():
+    """Per-run estimated spend cap. Default $19, never above $20."""
+    raw = (os.environ.get("FINFINDR_ANTHROPIC_SPEND_CAP_USD") or "").strip()
+    try:
+        value = float(raw) if raw else ANTHROPIC_SPEND_CAP_DEFAULT
+    except ValueError:
+        value = ANTHROPIC_SPEND_CAP_DEFAULT
+    if value != value:  # NaN
+        value = ANTHROPIC_SPEND_CAP_DEFAULT
+    return min(ANTHROPIC_SPEND_CAP_CEILING, max(0.0, value))
+
+
+def anthropic_run_id():
+    raw = (os.environ.get("FINFINDR_ANTHROPIC_RUN_ID") or "").strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", raw) else "default"
+
+
+def _anthropic_key():
+    """Read at call time. The value never leaves this module except in the x-api-key header."""
+    return (os.environ.get(ANTHROPIC_KEY_ENV) or "").strip()
+
+
+def _anthropic_ledger_path():
+    return os.path.join(cache_dir(), "anthropic-spend-" + anthropic_run_id() + ".json")
+
+
+def _anthropic_ledger_read():
+    try:
+        with open(_anthropic_ledger_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"usd": 0.0, "calls": 0}
+    if not isinstance(data, dict):
+        return {"usd": 0.0, "calls": 0}
+    try:
+        usd = float(data.get("usd") or 0.0)
+    except (TypeError, ValueError):
+        usd = 0.0
+    try:
+        calls = int(data.get("calls") or 0)
+    except (TypeError, ValueError):
+        calls = 0
+    return {"usd": max(0.0, usd), "calls": max(0, calls)}
+
+
+def _anthropic_ledger_write(ledger):
+    path = _anthropic_ledger_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump({"usd": round(ledger["usd"], 6), "calls": ledger["calls"]}, handle)
+    os.replace(temporary, path)
+
+
+def anthropic_spent_usd():
+    with _ANTHROPIC_LEDGER_LOCK:
+        return _anthropic_ledger_read()["usd"]
+
+
+def _anthropic_visual_tokens(jpeg_bytes):
+    """Anthropic's published rule: ceil(w/28) * ceil(h/28), high-resolution tier caps applied."""
+    px = _jpeg_pixel_size(jpeg_bytes)
+    try:
+        width, height = (int(part) for part in px.split("x"))
+    except (ValueError, AttributeError):
+        return 4784
+    longest = max(width, height, 1)
+    if longest > 2576:
+        scale = 2576.0 / longest
+        width, height = max(1, int(width * scale)), max(1, int(height * scale))
+    tokens = math.ceil(width / 28.0) * math.ceil(height / 28.0)
+    return min(tokens, 4784)
+
+
+def anthropic_call_reserve_usd(model, jpeg_bytes, prompt, extra_images=None):
+    """Worst-case estimate for one call: estimated input plus max_tokens of output."""
+    price_in, price_out = ANTHROPIC_PRICES.get(model, (0.0, 0.0))
+    text_tokens = int(math.ceil(estimate_text_tokens(prompt or "") * ANTHROPIC_TEXT_TOKEN_FACTOR))
+    image_tokens = _anthropic_visual_tokens(jpeg_bytes)
+    image_tokens += ANTHROPIC_EXTRA_IMAGE_TOKENS * len([u for u in (extra_images or []) if u])
+    return (text_tokens + image_tokens) * price_in / 1e6 + anthropic_max_tokens() * price_out / 1e6
+
+
+def anthropic_usage_cost_usd(model, input_tokens, output_tokens):
+    price_in, price_out = ANTHROPIC_PRICES.get(model, (0.0, 0.0))
+    return (input_tokens or 0) * price_in / 1e6 + (output_tokens or 0) * price_out / 1e6
+
+
+def _anthropic_reserve(model, reserve):
+    """Hold the worst case before the call. False when the run cap would be passed."""
+    token = uuid.uuid4().hex
+    with _ANTHROPIC_LEDGER_LOCK:
+        spent = _anthropic_ledger_read()["usd"]
+        held = sum(_ANTHROPIC_RESERVED.values())
+        if spent + held + reserve > anthropic_spend_cap_usd() + 1e-9:
+            return None
+        _ANTHROPIC_RESERVED[token] = reserve
+    return token
+
+
+def _anthropic_settle(token, charge):
+    """Release the hold and add what the call is counted as costing."""
+    with _ANTHROPIC_LEDGER_LOCK:
+        _ANTHROPIC_RESERVED.pop(token, None)
+        ledger = _anthropic_ledger_read()
+        ledger["usd"] += max(0.0, float(charge or 0.0))
+        ledger["calls"] += 1
+        try:
+            _anthropic_ledger_write(ledger)
+        except OSError:
+            app.logger.warning("anthropic spend ledger write failed")
+
+
+def anthropic_meta():
+    """Plain values only. Never the key."""
+    model = anthropic_model_for_call()
+    return {
+        "provider": "anthropic",
+        "model": model,
+        "model_allowed": anthropic_model_allowed(model),
+        "key_present": bool(_anthropic_key()),
+        "anthropic_version": anthropic_version(),
+        "max_tokens": anthropic_max_tokens(),
+        "thinking": "model_default",
+        "temperature_sent": False,
+        "run_id": anthropic_run_id(),
+        "spend_cap_usd": anthropic_spend_cap_usd(),
+        "spend_usd_estimate": round(anthropic_spent_usd(), 4),
+    }
+
+
+def _anthropic_image_block(image_url):
+    """Reference photo for the Messages API. https URLs and base64 data URLs only."""
+    if not isinstance(image_url, str) or not image_url:
+        return None
+    if image_url.startswith("https://"):
+        return {"type": "image", "source": {"type": "url", "url": image_url}}
+    match = re.match(r"^data:(image/(?:jpeg|png|gif|webp));base64,(.+)$", image_url, re.S)
+    if match:
+        return {"type": "image", "source": {"type": "base64", "media_type": match.group(1), "data": match.group(2)}}
+    return None
+
+
+def _anthropic_payload(jpeg_bytes, prompt, model, extra_images=None):
+    """Image first, then the unchanged FinFindr prompt. No temperature or seed is sent."""
+    content = [{
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(jpeg_bytes or b"").decode("ascii")},
+    }]
+    for image_url in extra_images or []:
+        block = _anthropic_image_block(image_url)
+        if block:
+            content.append(block)
+    content.append({"type": "text", "text": prompt or ""})
+    return {
+        "model": model,
+        "max_tokens": anthropic_max_tokens(),
+        "messages": [{"role": "user", "content": content}],
+    }
+
+
+def _anthropic_error_type(resp):
+    try:
+        data = resp.json()
+    except Exception:
+        return ""
+    err = data.get("error") if isinstance(data, dict) else None
+    kind = err.get("type") if isinstance(err, dict) else ""
+    return kind if isinstance(kind, str) and _ANTHROPIC_ERROR_TYPE.match(kind) else ""
+
+
+def _anthropic_to_responses_shape(data):
+    """Messages API reply -> the Responses-API shape the rest of the app already reads.
+
+    Only 'text' blocks are kept; thinking blocks are dropped. Usage keeps Anthropic's
+    input/output counts (thinking is billed inside output_tokens).
+    """
+    text = ""
+    for block in data.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text += block.get("text") or ""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    out = {
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+        "usage": {},
+        "provider": "anthropic",
+    }
+    for key in ("input_tokens", "output_tokens"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            out["usage"][key] = value
+    rid = data.get("id")
+    if isinstance(rid, str):
+        out["id"] = rid
+    stop = data.get("stop_reason")
+    if isinstance(stop, str) and _ANTHROPIC_ERROR_TYPE.match(stop):
+        out["stop_reason"] = stop
+    return out, text
+
+
+def _call_anthropic_once(jpeg_bytes, prompt, model, timeout, extra_images=None, progress=None, role=""):
+    """One Claude attempt. Every failure is retryable, so the app answers 'unsure', never a name."""
+    started = time.perf_counter()
+    timing = progress if progress is not None else _new_call_timing(jpeg_bytes, model, role)
+    timing["model"] = model or ""
+    if role:
+        timing["role"] = role
+
+    def finish(result):
+        timing["ms"] = result.get("ms")
+        timing["model"] = result.get("model") or model or ""
+        if not result.get("ok"):
+            timing["error"] = result.get("error") or "failed"
+        else:
+            timing.pop("error", None)
+        result["timing"] = _public_call_timing(timing)
+        return result
+
+    def refuse(error):
+        elapsed = int(round((time.perf_counter() - started) * 1000))
+        return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": error, "status": 200})
+
+    if not anthropic_model_allowed(model):
+        app.logger.error("anthropic refused reason=model_not_allowed model=%s", model)
+        return refuse("model_not_allowed")
+    api_key = _anthropic_key()
+    if not api_key:
+        app.logger.error("anthropic refused reason=no_api_key (%s is not set)", ANTHROPIC_KEY_ENV)
+        return refuse("no_api_key")
+    reserve = anthropic_call_reserve_usd(model, jpeg_bytes, prompt, extra_images)
+    hold = _anthropic_reserve(model, reserve)
+    if hold is None:
+        app.logger.error(
+            "anthropic refused reason=spend_cap run_id=%s cap_usd=%.2f", anthropic_run_id(), anthropic_spend_cap_usd(),
+        )
+        return refuse("spend_cap")
+
+    payload = _anthropic_payload(jpeg_bytes, prompt, model, extra_images)
+    headers = {"x-api-key": api_key, "anthropic-version": anthropic_version(), "content-type": "application/json"}
+    charge = reserve  # a call that never answers is counted at its worst case
+    resp = None
+    try:
+        for attempt in range(1, 4):
+            timing["http_tries"] = attempt
+            timing["headers_arrived"] = False
+            timing["response_bytes_arrived"] = False
+            timing["headers_ms"] = None
+            timing["request_id"] = None
+            _bump_stat("external_calls")
+            try:
+                resp = http.post(
+                    ANTHROPIC_URL,
+                    headers=headers,
+                    json=payload,
+                    timeout=max(1.0, timeout),
+                    hooks={"response": [_headers_timing_hook(timing, api_key)]},
+                )
+            except requests.Timeout:
+                elapsed = int(round((time.perf_counter() - started) * 1000))
+                app.logger.warning("anthropic timeout model=%s after %sms", model, elapsed)
+                return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "timeout", "status": 504})
+            except requests.RequestException as exc:
+                elapsed = int(round((time.perf_counter() - started) * 1000))
+                app.logger.warning("anthropic connection error model=%s: %s", model, type(exc).__name__)
+                return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "connection", "status": 502})
+            try:
+                _apply_headers_timing(timing, resp, api_key)
+            except Exception:
+                pass
+            if resp.status_code in (429, 529) and attempt < 3:
+                delay = _retry_after_seconds(resp, attempt) + random.uniform(0.0, 0.25)
+                app.logger.warning("anthropic HTTP %s model=%s; retrying in %.2fs", resp.status_code, model, delay)
+                time.sleep(min(delay, 2.0))
+                continue
+            break
+        elapsed = int(round((time.perf_counter() - started) * 1000))
+        if not resp.ok:
+            charge = 0.0  # an error reply carries no generation
+            kind = _anthropic_error_type(resp)
+            app.logger.error("anthropic HTTP %s model=%s type=%s", resp.status_code, model, kind or "unknown")
+            error = "rate_limited" if resp.status_code == 429 else f"http_{resp.status_code}"
+            return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": error, "status": 200})
+        try:
+            raw = resp.json()
+        except ValueError:
+            raw = None
+        if not isinstance(raw, dict):
+            app.logger.warning("anthropic invalid JSON model=%s", model)
+            return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "invalid_json", "status": 502})
+        data, text = _anthropic_to_responses_shape(raw)
+        usage = data.get("usage") or {}
+        if "input_tokens" in usage and "output_tokens" in usage:
+            charge = anthropic_usage_cost_usd(model, usage["input_tokens"], usage["output_tokens"])
+        try:
+            _apply_body_timing(timing, resp, data, api_key)
+        except Exception:
+            pass
+        if not text.strip():
+            app.logger.warning("anthropic empty reply model=%s stop_reason=%s", model, data.get("stop_reason") or "")
+            return finish({"ok": False, "retryable": True, "model": model, "ms": elapsed, "error": "empty_reply", "status": 200})
+        return finish({"ok": True, "retryable": False, "model": model, "ms": elapsed, "data": data, "status": 200})
+    finally:
+        _anthropic_settle(hold, charge)
+
+
 _MODEL_CACHE = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 MODEL_CACHE_TTL = 6 * 60 * 60
@@ -3812,7 +4201,13 @@ def _model_cache_put(key, result):
 
 def _call_vision_model(jpeg_bytes, prompt, model, timeout, api_key, extra_images=None, extra_detail="low", use_cache=True, role=""):
     """One model attempt, stopped when the wall clock runs out even if the socket keeps trickling."""
-    cache_key = _model_cache_key(jpeg_bytes, prompt, model, extra_images)
+    if anthropic_enabled():
+        # FF-47: every model call in this request goes to the one configured Claude model.
+        # The provider is part of the cache key, so a grok reply is never replayed as Claude.
+        model = anthropic_model_for_call()
+        cache_key = _model_cache_key(jpeg_bytes, prompt, ANTHROPIC_CACHE_PREFIX + model, extra_images)
+    else:
+        cache_key = _model_cache_key(jpeg_bytes, prompt, model, extra_images)
     if use_cache and model_cache_enabled():
         cached = _model_cache_get(cache_key)
         if cached is not None:
@@ -4545,6 +4940,8 @@ def _apply_model_bundle(meta, bundle, final_source=""):
     meta["agreement"] = bool(bundle.get("agreement"))
     meta["final_source"] = final_source or ""
     meta["fallback_used"] = False
+    if anthropic_enabled():
+        meta["anthropic"] = anthropic_meta()
     apply_instrumentation_basics(meta, bundle)
     return meta
 
@@ -7380,7 +7777,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -7522,6 +7919,10 @@ def flags_snapshot():
         if trait_hints_group_enabled():
             # FF-41 try 2: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["TRAIT_HINTS_GROUP"] = True
+        if anthropic_enabled():
+            # FF-47: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["ANTHROPIC"] = True
+            snapshot["CLAUDE_MODEL"] = _safe_value(anthropic_model_for_call())
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
