@@ -6155,7 +6155,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -7982,3 +7982,556 @@ class LandTextGuardTests(unittest.TestCase):
         on = self._run(text, guard="1")
         self.assertEqual(off.get("reason"), on.get("reason"))
         self.assertEqual(off.get("candidates"), on.get("candidates"))
+
+# --- FF-41 try 2 (plan variant 3): per-group hints behind FINFINDR_TRAIT_HINTS_GROUP (default OFF) ---
+# Attempted change, not measured. Router replies are mocked; no live model calls.
+
+GROUP_ENV_NAMES = (
+    "FINFINDR_TRAIT_HINTS_GROUP", "FINFINDR_TRAIT_HINTS_WIDE", "FINFINDR_TRAIT_HINTS",
+    "FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT", "FINFINDR_TRAIT_HINTS_GROUP_MODEL",
+)
+
+
+def _group_hint_phrases():
+    """A unique morphology phrase per router id, taken from that id's added hint lines."""
+    return {
+        "sea_star": ("Five flexible triangular arms", "Many stout tapering arms around a central disc"),
+        "urchin": ("pencil-like primary spines",),
+        "squirrelfish": ("long stout spine at the preopercle",),
+        "sergeant": ("steepest from the front of the eye",),
+        "chiton": ("clusters of spines on the girdle",),
+        "sea_slug": ("lateral ruffled parapodia",),
+        "nerite": ("comb-like ridges next to the aperture",),
+        "triggerfish": ("naked at the front",),
+        "hammerhead": ("prominent central indentation",),
+        "sea_turtle": ("overlapping scutes",),
+        "manta_devil_ray": ("paddle-like head extensions",),
+        "moray": ("a rear nostril that is only a raised rim",),
+        "grouper": ("saw-toothed tail margin",),
+        "porcupine_burrfish": ("erectile spines",),
+        "cornet_trumpet": ("long central filament",),
+    }
+
+
+class TraitHintsGroupTests(unittest.TestCase):
+    """Per-group hint selection and strict router parsing."""
+
+    def setUp(self):
+        for name in GROUP_ENV_NAMES:
+            os.environ.pop(name, None)
+        self._tokens = []
+
+    def tearDown(self):
+        for name in GROUP_ENV_NAMES:
+            os.environ.pop(name, None)
+        finfindr_server._TRAIT_HINT_GROUP_CHOICE.set(None)
+        finfindr_server._TRAIT_HINT_GROUP_RECORD.set(None)
+
+    def _lines(self, choice):
+        finfindr_server._TRAIT_HINT_GROUP_CHOICE.set(choice)
+        return finfindr_server.cortez_identify_lookalike_lines()
+
+    def test_flag_is_off_by_default_hidden_from_snapshot_and_in_allowlist(self):
+        self.assertFalse(finfindr_server.trait_hints_group_enabled())
+        self.assertFalse(finfindr_server.trait_hints_group_active())
+        self.assertNotIn("TRAIT_HINTS_GROUP", finfindr_server.flags_snapshot())
+        self.assertIn("TRAIT_HINTS_GROUP", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        flags, error = finfindr_server.parse_eval_flags("TRAIT_HINTS_GROUP=1,TRAIT_HINTS_WIDE=1")
+        self.assertEqual(error, "")
+        self.assertEqual(flags, {"FINFINDR_TRAIT_HINTS_GROUP": True, "FINFINDR_TRAIT_HINTS_WIDE": True})
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        self.assertTrue(finfindr_server.trait_hints_group_enabled())
+        self.assertFalse(finfindr_server.trait_hints_group_active(), "group alone must not activate without WIDE")
+        self.assertIs(finfindr_server.flags_snapshot()["TRAIT_HINTS_GROUP"], True)
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self.assertTrue(finfindr_server.trait_hints_group_active())
+
+    def test_group_on_without_wide_keeps_the_full_wide_behaviour_off(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        self.assertIs(finfindr_server.cortez_identify_lookalike_lines(), finfindr_server.CORTEZ_LOOKALIKE_LINES)
+        finfindr_server._TRAIT_HINT_GROUP_CHOICE.set("urchin")
+        self.assertIs(finfindr_server.cortez_identify_lookalike_lines(), finfindr_server.CORTEZ_LOOKALIKE_LINES)
+
+    def test_no_choice_with_both_flags_on_is_the_full_widened_list(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        finfindr_server._TRAIT_HINT_GROUP_CHOICE.set(None)
+        lines = finfindr_server.cortez_identify_lookalike_lines()
+        self.assertEqual(lines[-len(finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES):], finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES)
+
+    def test_each_group_id_adds_only_its_own_block(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        phrases = _group_hint_phrases()
+        base = finfindr_server.CORTEZ_LOOKALIKE_LINES
+        for group_id in finfindr_server.TRAIT_HINT_GROUP_IDS:
+            lines = self._lines(group_id)
+            text = "\n".join(lines)
+            for phrase in phrases[group_id]:
+                self.assertIn(phrase, text, f"{group_id} missing its own hint")
+            for other, other_phrases in phrases.items():
+                if other == group_id:
+                    continue
+                for phrase in other_phrases:
+                    if phrase in "\n".join(base):
+                        continue  # already in today's base Cortez block
+                    self.assertNotIn(phrase, text, f"{group_id} leaked {other} hint: {phrase}")
+            # Base Cortez block is always present (header, hawkfish, wrasse ... Felimare/Nerita).
+            for line in (base[0], base[1], *base[3:]):
+                self.assertIn(line, lines)
+
+    def test_unknown_adds_no_hint_and_equals_the_base_block(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self.assertEqual(tuple(self._lines("unknown")), tuple(finfindr_server.CORTEZ_LOOKALIKE_LINES))
+
+    def test_urchin_block_does_not_name_Heliaster(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        urchin = "\n".join(self._lines("urchin"))
+        self.assertIn("Eucidaris thouarsii", urchin)
+        self.assertNotIn("Heliaster", urchin)
+        star = "\n".join(self._lines("sea_star"))
+        self.assertIn("Heliaster kubiniji", star)
+        self.assertIn("Five flexible triangular arms", star)
+        combined = finfindr_server.CORTEZ_TRAIT_HINT_EXTRA_LINES[6]
+        self.assertIn("a rounded test with thick blunt pencil-like primary spines and no arms means Eucidaris thouarsii.", combined)
+        self.assertIn("Many stout tapering arms around a central disc (adults often 20 to 25) means Heliaster kubiniji, not an urchin.", combined)
+        self.assertIn("a rounded test with thick blunt pencil-like primary spines and no arms means Eucidaris thouarsii.",
+                      finfindr_server.CORTEZ_TRAIT_HINT_URCHIN_ONLY_LINE)
+
+    def test_strict_parsing(self):
+        parse = finfindr_server.parse_group_router_reply
+        self.assertEqual(parse("Group id: urchin"), ("urchin", True))
+        self.assertEqual(parse("group id: SEA_STAR\n"), ("sea_star", True))
+        self.assertEqual(parse("cornet_trumpet"), ("cornet_trumpet", True))
+        self.assertEqual(parse("Group id: unknown"), ("unknown", True))
+        for bad in (
+            "", "   ", "land", "Group id: land", "Group id: urchin\nGroup id: sea_star",
+            "urchin or sea_star", "Group id: urchin.", "I think it is a sea star", "Group id:",
+            "Group: urchin", "starfish", "Group id: sea star", "```\nGroup id: urchin\n```\nextra",
+        ):
+            self.assertEqual(parse(bad), ("unknown", False), repr(bad))
+
+    def test_router_prompt_has_no_species_or_genus_names_from_the_hint_blocks(self):
+        prompt = finfindr_server.group_router_prompt()
+        blocks = (
+            list(finfindr_server.CORTEZ_LOOKALIKE_LINES)
+            + [finfindr_server.CORTEZ_TRAIT_HINT_STAR_LINE]
+            + list(finfindr_server.CORTEZ_TRAIT_HINT_EXTRA_LINES)
+            + list(finfindr_server.CORTEZ_TRAIT_HINT_WIDE_LINES)
+            + [finfindr_server.CORTEZ_TRAIT_HINT_URCHIN_ONLY_LINE, finfindr_server.CORTEZ_TRAIT_HINT_HELIASTER_ONLY_LINE]
+        )
+        text = "\n".join(blocks)
+        # Scientific names in the hint blocks are written in parentheses: "(Genus epithet)".
+        binomials = set(re.findall(r"\(([A-Z][a-z]{2,})\s+([a-z]{3,})\)", text))
+        binomials |= {(g, e) for g, e in re.findall(r"\b([A-Z][a-z]{2,})\s+([a-z]{3,})\b", text)
+                      if g in {b[0] for b in binomials}}
+        genera = {g for g, _ in binomials}
+        # Single-word scientific names used in the blocks (e.g. "a porcupinefish (Diodon)").
+        genera |= set(re.findall(r"\(([A-Z][a-z]{3,})\)", text))
+        self.assertGreaterEqual(len(genera), 30)
+        ids = set(finfindr_server.TRAIT_HINT_GROUP_IDS) | {"unknown"}
+        for genus in sorted(genera):
+            # Scientific names are capitalised. A closed id that is also an English group word
+            # (the id "chiton" vs the genus "Chiton") is allowed only in its lowercase id form.
+            self.assertIsNone(re.search(rf"\b{re.escape(genus)}\b", prompt), f"router prompt names genus {genus}")
+            if genus.lower() not in ids:
+                self.assertIsNone(
+                    re.search(rf"\b{re.escape(genus)}\b", prompt, re.IGNORECASE), f"router prompt names genus {genus}",
+                )
+        for genus, epithet_ in sorted(binomials):
+            self.assertNotIn(f"{genus} {epithet_}".lower(), prompt.lower())
+        for group_id in finfindr_server.TRAIT_HINT_GROUP_IDS + ("unknown",):
+            self.assertIn(f"- {group_id}:", prompt)
+        self.assertIn("tubular", prompt)
+        self.assertIn("trailing filament on a deep, disc-shaped fish is not this group", prompt)
+
+    def test_router_timeout_env_default_and_bounds(self):
+        self.assertEqual(finfindr_server.group_router_timeout(), 15.0)
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT"] = "8"
+        self.assertEqual(finfindr_server.group_router_timeout(), 8.0)
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT"] = "0"
+        self.assertEqual(finfindr_server.group_router_timeout(), 1.0)
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT"] = "abc"
+        self.assertEqual(finfindr_server.group_router_timeout(), 15.0)
+
+
+class TraitHintsGroupRequestTests(unittest.TestCase):
+    """HTTP path: router mocked through the fake model POST. Checks hint choice and that outcomes do not change."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+    BASE = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+    def fake_post(self, url, json=None, **kwargs):
+        prompt = ""
+        try:
+            content = (json or {})["input"][0]["content"]
+            prompt = next(part.get("text", "") for part in content if part.get("type") == "input_text")
+        except (KeyError, IndexError, StopIteration, TypeError):
+            prompt = ""
+        with self._calls_lock:
+            self.captured.setdefault("all_prompts", []).append(prompt)
+        if finfindr_server.GROUP_ROUTER_MARKER in prompt:
+            with self._calls_lock:
+                self.captured.setdefault("router_calls", []).append({"timeout": kwargs.get("timeout"), "prompt": prompt})
+            mode = self.captured.get("router_mode")
+            if mode == "hang":
+                time.sleep(self.captured.get("router_hang_s", 3.0))
+            if mode == "timeout":
+                raise requests.Timeout("router slow")
+            if mode == "error":
+                return FakeResponse({"error": "upstream"}, status=503)
+            if mode == "raise":
+                raise RuntimeError("router boom")
+            text = self.captured.get("router_text", "Group id: unknown")
+            return FakeResponse({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": 900, "output_tokens": 8, "total_tokens": 908},
+            })
+        return IdentifyTests.fake_post(self, url, json=json, **kwargs)
+
+    def tearDown(self):
+        for name in GROUP_ENV_NAMES + ("FINFINDR_LAND_NOT_MARINE", "FINFINDR_LAND_TEXT_GUARD", "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN"):
+            os.environ.pop(name, None)
+        IdentifyTests.tearDown(self)
+
+    def _identify_prompts(self):
+        return [p for p in self.captured.get("all_prompts") or [] if p.startswith("You are a marine biologist")]
+
+    def _router_calls(self):
+        return self.captured.get("router_calls") or []
+
+    def _both_on(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+
+    def _outcome_fields(self, body):
+        meta = body.get("meta") or {}
+        return {
+            "result_text": body.get("result_text"),
+            "certainty": body.get("certainty"),
+            "reason": body.get("reason"),
+            "candidates": body.get("candidates"),
+            "answer_final": meta.get("answer_final"),
+            "land_rule": meta.get("land_rule"),
+            "photo_quality": body.get("photo_quality"),
+        }
+
+    def test_flag_off_makes_no_router_call_and_adds_no_meta(self):
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._router_calls(), [])
+        self.assertNotIn("trait_hints_group", body["meta"])
+        self.assertFalse(any(t.get("role") == "group_router" for t in body["meta"].get("call_timing") or []))
+
+    def test_group_on_without_wide_makes_no_router_call(self):
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(self._router_calls(), [])
+        self.assertNotIn("trait_hints_group", body["meta"])
+
+    def test_router_ok_urchin_puts_only_the_urchin_hint_in_identify_prompt(self):
+        self._both_on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["router_text"] = "Group id: urchin"
+        body = self.post_photo(**self.BASE).get_json()
+        self.assertEqual(len(self._router_calls()), 1)
+        prompts = self._identify_prompts()
+        self.assertTrue(prompts)
+        for prompt in prompts:
+            self.assertIn("pencil-like primary spines", prompt)
+            self.assertNotIn("Heliaster", prompt)
+            self.assertNotIn("long central filament", prompt)
+        rec = body["meta"]["trait_hints_group"]
+        self.assertEqual((rec["id"], rec["status"], rec["hint_applied"]), ("urchin", "ok", True))
+        self.assertIsInstance(rec["latency_ms"], int)
+        router_timing = [t for t in body["meta"]["call_timing"] if t.get("role") == "group_router"]
+        self.assertEqual(len(router_timing), 1)
+        self.assertEqual(router_timing[0]["router_status"], "ok")
+        self.assertEqual(router_timing[0]["router_id"], "urchin")
+        self.assertIsInstance(router_timing[0]["ms"], int)
+
+    def test_router_cornet_id_adds_only_cornet_hint(self):
+        self._both_on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["router_text"] = "Group id: cornet_trumpet"
+        self.post_photo(**self.BASE).get_json()
+        for prompt in self._identify_prompts():
+            self.assertIn("long central filament", prompt)
+            self.assertNotIn("prominent central indentation", prompt)
+            self.assertNotIn("pencil-like primary spines", prompt)
+
+    def test_router_land_junk_timeout_error_leave_outcome_unchanged_and_add_no_hint(self):
+        """PO condition 2: a land/junk/failed router reply only removes added hints; nothing else moves."""
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        cases = [
+            ("land", {"router_text": "Group id: land"}, "bad"),
+            ("junk", {"router_text": "This is a dog on the beach. Group id: urchin maybe"}, "bad"),
+            ("two_ids", {"router_text": "Group id: urchin\nGroup id: sea_star"}, "bad"),
+            ("timeout", {"router_mode": "timeout"}, "timeout"),
+            ("error", {"router_mode": "error"}, "error"),
+            ("raise", {"router_mode": "raise"}, "error"),
+            ("unknown", {"router_text": "Group id: unknown"}, "ok"),
+        ]
+        for model_text in (FF52_GRAPSUS, FF52_GOOD_DOG):
+            os.environ.pop("FINFINDR_TRAIT_HINTS_GROUP", None)
+            os.environ.pop("FINFINDR_TRAIT_HINTS_WIDE", None)
+            self.captured.clear()
+            self.captured["model_text"] = model_text
+            base_body = self.post_photo(**self.BASE).get_json()
+            base_outcome = self._outcome_fields(base_body)
+            base_prompts = list(self._identify_prompts())
+            for label, router, want_status in cases:
+                self._both_on()
+                self.captured.clear()
+                self.captured["model_text"] = model_text
+                self.captured.update(router)
+                body = self.post_photo(**self.BASE).get_json()
+                self.assertEqual(len(self._router_calls()), 1, label)
+                self.assertEqual(self._outcome_fields(body), base_outcome, f"{label}: outcome changed")
+                self.assertEqual(self._identify_prompts(), base_prompts, f"{label}: identify prompt differs from base block")
+                rec = body["meta"]["trait_hints_group"]
+                self.assertEqual(rec["status"], want_status, label)
+                self.assertEqual(rec["id"], "unknown", label)
+                self.assertFalse(rec["hint_applied"], label)
+                timing = [t for t in body["meta"]["call_timing"] if t.get("role") == "group_router"]
+                self.assertEqual(len(timing), 1, label)
+                self.assertEqual(timing[0]["router_status"], want_status, label)
+
+    def test_router_hard_timeout_does_not_hold_the_answer(self):
+        self._both_on()
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT"] = "1"
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["router_mode"] = "hang"
+        self.captured["router_hang_s"] = 4.0
+        started = time.monotonic()
+        body = self.post_photo(**self.BASE).get_json()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.5, "router hang held the answer past its hard timeout")
+        rec = body["meta"]["trait_hints_group"]
+        self.assertEqual((rec["id"], rec["status"]), ("unknown", "timeout"))
+        self.assertGreaterEqual(rec["latency_ms"], 900)
+        for prompt in self._identify_prompts():
+            self.assertNotIn("pencil-like primary spines", prompt)
+            self.assertNotIn("long central filament", prompt)
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Grapsus grapsus")
+
+    def test_caribbean_photo_makes_no_router_call(self):
+        self._both_on()
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.post_photo(**dict(self.BASE, region="caribbean", lat="18.0", lng="-66.0")).get_json()
+        self.assertEqual(self._router_calls(), [])
+        self.assertNotIn("trait_hints_group", body["meta"])
+
+    def test_eval_header_turns_group_on_for_one_request(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = "unit-test-eval-token"
+        os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = "1"
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.captured["router_text"] = "Group id: sea_turtle"
+        data = {"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")}
+        data.update(self.BASE)
+        response = self.client.post(
+            "/identify", data=data, content_type="multipart/form-data",
+            headers={"X-FinFindr-Eval-Token": "unit-test-eval-token", "X-FinFindr-Eval-Flags": "TRAIT_HINTS_GROUP=1"},
+        )
+        body = response.get_json()
+        self.assertEqual(len(self._router_calls()), 1)
+        self.assertIs(body["meta"]["eval_override"]["flags"]["TRAIT_HINTS_GROUP"], True)
+        self.assertEqual(body["meta"]["trait_hints_group"]["id"], "sea_turtle")
+        self.assertNotIn("unit-test-eval-token", response.get_data(as_text=True))
+
+
+    def test_router_land_reply_does_not_fire_the_land_text_guard(self):
+        """A router reply of 'land' only withholds added hints; it must not set not_marine or land_rule."""
+        os.environ["FINFINDR_LAND_TEXT_GUARD"] = "1"
+        os.environ["FINFINDR_LAND_NOT_MARINE"] = "1"
+        cases = {
+            "named_crab": FF52_GRAPSUS,
+            "no_name_sea": (
+                "Photo quality: invalid\n"
+                "Photo issue: murky close-up of rock and shell gravel; no animal body plan is discernible\n"
+                "Common name: none\nScientific name: none\nGroup: none\nConfidence: low\n"
+                "Notes: underwater rubble only\nCandidate 1: none | none | low | outline only\n"
+            ),
+        }
+        for label, text in cases.items():
+            # Baseline: land text guard on, group flags off (no router).
+            for name in GROUP_ENV_NAMES:
+                os.environ.pop(name, None)
+            self.captured.clear()
+            self.captured["model_text"] = text
+            base = self.post_photo(**self.BASE).get_json()
+            self.assertNotEqual(base.get("reason"), "not_marine", label)
+            self.assertNotIn("land_rule", base.get("meta") or {}, label)
+            base_out = self._outcome_fields(base)
+
+            self._both_on()
+            self.captured.clear()
+            self.captured["model_text"] = text
+            self.captured["router_text"] = "Group id: land"
+            body = self.post_photo(**self.BASE).get_json()
+            rec = body["meta"]["trait_hints_group"]
+            self.assertEqual((rec["id"], rec["status"], rec["hint_applied"]), ("unknown", "bad", False), label)
+            self.assertNotEqual(body.get("reason"), "not_marine", label)
+            self.assertNotIn("land_rule", body.get("meta") or {}, label)
+            self.assertEqual(self._outcome_fields(body), base_out, label)
+
+class TraitHintsGroupFlagOffBodyTests(unittest.TestCase):
+    """Flag-off bodies match the FF-52 golden (ff52 normalizer sorts call_timing by (role, model))."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+
+    def tearDown(self):
+        for name in GROUP_ENV_NAMES:
+            os.environ.pop(name, None)
+        IdentifyTests.tearDown(self)
+
+    def _check(self, group_env, wide_env=None):
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        if group_env is not None:
+            os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = group_env
+        if wide_env is not None:
+            os.environ["FINFINDR_TRAIT_HINTS_WIDE"] = wide_env
+        current = ff52_flag_off_scenarios(self)
+        self.assertEqual(set(current), set(golden))
+        for name in golden:
+            self.assertEqual(
+                json.dumps(current[name], sort_keys=True), json.dumps(golden[name], sort_keys=True),
+                f"{name} group={group_env} wide={wide_env}",
+            )
+
+    def test_group_unset_bodies_match_golden(self):
+        self._check(None)
+
+    def test_group_zero_bodies_match_golden(self):
+        self._check("0")
+
+    def test_group_off_word_bodies_match_golden(self):
+        self._check("off")
+
+    def test_group_on_without_wide_adds_only_its_own_flags_entry_and_no_router(self):
+        """GROUP on without WIDE is inactive: no router call; the only body change is meta.flags.TRAIT_HINTS_GROUP."""
+        os.environ["FINFINDR_TRAIT_HINTS_GROUP"] = "1"
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        current = ff52_flag_off_scenarios(self)
+        for name in golden:
+            got = json.loads(json.dumps(current[name], sort_keys=True))
+            flags = ((got.get("body") or {}).get("meta") or {}).get("flags")
+            if isinstance(flags, dict) and "TRAIT_HINTS_GROUP" in flags:
+                self.assertIs(flags.pop("TRAIT_HINTS_GROUP"), True)
+            self.assertEqual(json.dumps(got, sort_keys=True), json.dumps(golden[name], sort_keys=True), name)
+
+
+class CombinedFlagGoldenTests(unittest.TestCase):
+    """Combined build checks: both flags off is byte-identical; LAND_TEXT_GUARD alone leaves non-land rows unchanged except meta.flags."""
+
+    setUp = IdentifyTests.setUp
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+
+    # ff52_flag_off_scenarios land rows (named/poor dog with LAND_NOT_MARINE=1). Excluded from check #2.
+    LAND_GOLDEN_ROWS = frozenset({"land_dog_on", "land_poor_dog_on"})
+
+    # Replay rows from the land-guard "must not fire" set (includes the kingbird case; do not widen the guard).
+    NON_LAND_REPLAY = (
+        LandTextGuardTests._none_reply("extremely blurry with no visible features or body details", quality="poor"),
+        LandTextGuardTests._none_reply("murky close-up of rock and shell gravel; no animal body plan is discernible", quality="poor"),
+        LandTextGuardTests._none_reply("shows birds, not a marine invertebrate/fish", notes="image mismatch with query"),
+        LandTextGuardTests._none_reply("blurry animal on rocks at the tide line, possibly a seal"),
+        LandTextGuardTests._none_reply("dark blurry shape on the beach, a sea turtle?"),
+        LandTextGuardTests._none_reply("not a real animal; glossy painted carving or figurine on dry wood"),
+        LandTextGuardTests._none_reply("the subject is a small bird perched on a tree branch against the sky, not a marine animal"),
+        FF52_GRAPSUS,
+        FF52_LOW,
+        FF52_UNUSABLE,
+    )
+
+    def tearDown(self):
+        for name in GROUP_ENV_NAMES + ("FINFINDR_LAND_TEXT_GUARD", "FINFINDR_LAND_NOT_MARINE"):
+            os.environ.pop(name, None)
+        IdentifyTests.tearDown(self)
+
+    @staticmethod
+    def _drop_flag(norm, flag):
+        """Deep-copy a ff52-normalized {body, model_calls} and remove flag from meta.flags if present."""
+        copy = json.loads(json.dumps(norm))
+        flags = ((copy.get("body") or {}).get("meta") or {}).get("flags")
+        if isinstance(flags, dict) and flag in flags:
+            value = flags.pop(flag)
+            return copy, value
+        return copy, None
+
+    def test_both_new_flags_off_bodies_match_the_ff52_golden(self):
+        """Golden check #1: GROUP, WIDE and LAND_TEXT_GUARD all off -> byte-identical to tree 297456d2."""
+        for name in GROUP_ENV_NAMES + ("FINFINDR_LAND_TEXT_GUARD",):
+            os.environ.pop(name, None)
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        current = ff52_flag_off_scenarios(self)
+        self.assertEqual(set(current), set(golden))
+        for name in golden:
+            self.assertEqual(
+                json.dumps(current[name], sort_keys=True), json.dumps(golden[name], sort_keys=True), name,
+            )
+
+    def test_land_text_guard_alone_leaves_non_land_golden_and_replay_rows_identical_except_flags(self):
+        """Golden check #2 (PO): only LAND_TEXT_GUARD on, GROUP and WIDE off.
+
+        Every non-land ff52 golden row, and the land-guard's non-land replay replies, must match
+        base except the meta.flags.LAND_TEXT_GUARD entry. The kingbird replay is included; the
+        guard is not widened for it.
+        """
+        for name in GROUP_ENV_NAMES:
+            os.environ.pop(name, None)
+        os.environ["FINFINDR_LAND_TEXT_GUARD"] = "1"
+        golden = json.loads(FF52_GOLDEN.read_text(encoding="utf-8"))
+        current = ff52_flag_off_scenarios(self)
+        non_land = [name for name in golden if name not in self.LAND_GOLDEN_ROWS]
+        self.assertGreaterEqual(len(non_land), 7)
+        for name in non_land:
+            got, flag_value = self._drop_flag(current[name], "LAND_TEXT_GUARD")
+            self.assertIs(flag_value, True, name)
+            self.assertEqual(
+                json.dumps(got, sort_keys=True), json.dumps(golden[name], sort_keys=True), name,
+            )
+
+        # Replay rows: compare LAND_TEXT_GUARD on vs both flags off, except meta.flags.
+        # Clear caches before each request so cache-dependent meta.external_calls stays comparable.
+        os.environ.pop("FINFINDR_LAND_TEXT_GUARD", None)
+        for name in GROUP_ENV_NAMES:
+            os.environ.pop(name, None)
+        fields = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0", "model": "grok-4.7"}
+
+        def _fresh_identify(text):
+            finfindr_server._SPECIES_CACHE.clear()
+            finfindr_server._INAT_JSON_CACHE.clear()
+            finfindr_server.clear_persisted_caches()
+            finfindr_server.clear_model_cache()
+            finfindr_server._inat_cache.clear()
+            finfindr_server._PHOTO_CACHE.clear()
+            self.inat_handler = None
+            self.fail_timeout.clear()
+            self.captured.clear()
+            self.captured["model_text"] = text
+            return ff52_normalize(self.post_photo(**fields).get_json())
+
+        for i, text in enumerate(self.NON_LAND_REPLAY):
+            off = _fresh_identify(text)
+            os.environ["FINFINDR_LAND_TEXT_GUARD"] = "1"
+            on = _fresh_identify(text)
+            os.environ.pop("FINFINDR_LAND_TEXT_GUARD", None)
+            on_stripped, flag_value = self._drop_flag({"body": on}, "LAND_TEXT_GUARD")
+            self.assertIs(flag_value, True, i)
+            self.assertNotEqual((on or {}).get("reason"), "not_marine", i)
+            self.assertEqual(json.dumps(on_stripped["body"], sort_keys=True), json.dumps(off, sort_keys=True), i)

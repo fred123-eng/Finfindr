@@ -1694,6 +1694,18 @@ CORTEZ_TRAIT_HINT_WIDE_LINES = (
 
 def cortez_identify_lookalike_lines():
     """Look-alike lines for the first identify prompt. Flag off = today's lines, unchanged."""
+    choice = _TRAIT_HINT_GROUP_CHOICE.get()
+    if choice is not None and trait_hints_group_active():
+        # FF-41 try 2: only the added block for the router's group id (unknown = base block only).
+        replace_star, extra = TRAIT_HINT_GROUP_BLOCKS.get(choice, (False, ()))
+        star = CORTEZ_TRAIT_HINT_STAR_LINE if replace_star else CORTEZ_LOOKALIKE_LINES[2]
+        return (
+            CORTEZ_LOOKALIKE_LINES[0],
+            CORTEZ_LOOKALIKE_LINES[1],
+            star,
+            *extra,
+            *CORTEZ_LOOKALIKE_LINES[3:],
+        )
     if trait_hints_wide_enabled():
         return (
             CORTEZ_LOOKALIKE_LINES[0],
@@ -1712,6 +1724,319 @@ def cortez_identify_lookalike_lines():
         *CORTEZ_LOOKALIKE_LINES[3:],
         *CORTEZ_TRAIT_HINT_EXTRA_LINES,
     )
+
+
+
+
+# --- FF-41 try 2 (plan variant 3): per-group hints behind FINFINDR_TRAIT_HINTS_GROUP ----
+# Attempted change, default OFF, not measured. Active only when TRAIT_HINTS_WIDE is also on.
+# A short group-router call (one image, a closed list of body-plan ids, no species names)
+# runs before the first identify prompt is built. Only the added hint block for the chosen
+# id is put in that prompt. unknown / timeout / error / bad reply -> no added hint (today's
+# base Cortez block). The router result feeds ONLY the hint choice: it never touches
+# not_marine, names, certainty or any other decision. Design:
+# /workspace/finfindr-plans/FF41-TRY2-PER-GROUP-HINTS-DESIGN-20261204.md (sha 20d5cd40).
+
+TRAIT_HINTS_GROUP_FLAG = "FINFINDR_TRAIT_HINTS_GROUP"
+GROUP_ROUTER_MARKER = "TRAIT_HINTS_GROUP_ROUTER"
+GROUP_ROUTER_ROLE = "group_router"
+GROUP_ROUTER_TIMEOUT_DEFAULT = 15.0
+# Kept free on the job wall after the router, so the router can never use up the identify time.
+GROUP_ROUTER_RESERVE_S = 30.0
+
+# The combined Eucidaris/Heliaster bullet, split (same sentences, one species named per bullet).
+CORTEZ_TRAIT_HINT_URCHIN_ONLY_LINE = (
+    "- Slate-pencil urchin (Eucidaris thouarsii): a rounded test with thick blunt pencil-like primary "
+    "spines and no arms means Eucidaris thouarsii."
+)
+CORTEZ_TRAIT_HINT_HELIASTER_ONLY_LINE = (
+    "- Gulf sun star (Heliaster kubiniji): Many stout tapering arms around a central disc (adults often "
+    "20 to 25) means Heliaster kubiniji, not an urchin."
+)
+
+TRAIT_HINT_GROUP_IDS = (
+    "sea_star",
+    "urchin",
+    "squirrelfish",
+    "sergeant",
+    "chiton",
+    "sea_slug",
+    "nerite",
+    "triggerfish",
+    "hammerhead",
+    "sea_turtle",
+    "manta_devil_ray",
+    "moray",
+    "grouper",
+    "porcupine_burrfish",
+    "cornet_trumpet",
+)
+TRAIT_HINT_GROUP_UNKNOWN = "unknown"
+
+# Router id -> (replace the base short sea-star line with the extended star line, extra added lines).
+TRAIT_HINT_GROUP_BLOCKS = {
+    "sea_star": (True, (CORTEZ_TRAIT_HINT_HELIASTER_ONLY_LINE,)),
+    "urchin": (False, (CORTEZ_TRAIT_HINT_URCHIN_ONLY_LINE,)),
+    "squirrelfish": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[0],)),
+    "sergeant": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[1],)),
+    "chiton": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[2],)),
+    "sea_slug": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[3],)),
+    "nerite": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[4],)),
+    "triggerfish": (False, (CORTEZ_TRAIT_HINT_EXTRA_LINES[5],)),
+    "hammerhead": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[0],)),
+    "sea_turtle": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[1],)),
+    "manta_devil_ray": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[2],)),
+    "moray": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[3],)),
+    "grouper": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[4],)),
+    "porcupine_burrfish": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[5],)),
+    "cornet_trumpet": (False, (CORTEZ_TRAIT_HINT_WIDE_LINES[6],)),
+}
+
+# The router id chosen for this request. None = per-group mode not applied (today's behaviour).
+_TRAIT_HINT_GROUP_CHOICE = contextvars.ContextVar("finfindr_trait_hint_group_choice", default=None)
+# The router record written to meta (only when the router was attempted).
+_TRAIT_HINT_GROUP_RECORD = contextvars.ContextVar("finfindr_trait_hint_group_record", default=None)
+
+
+def trait_hints_group_enabled():
+    """FINFINDR_TRAIT_HINTS_GROUP=1 turns on per-group hints (FF-41 try 2). Default OFF.
+
+    It has an effect only when TRAIT_HINTS_WIDE is also on. When off, no router call is made
+    and prompts and bodies are byte-identical to tree 297456d2. An authorised eval request may
+    set TRAIT_HINTS_GROUP=1 for one request through the eval flag header (EVAL_OVERRIDE_FLAGS).
+    """
+    forced = _eval_forced(TRAIT_HINTS_GROUP_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(TRAIT_HINTS_GROUP_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def trait_hints_group_active():
+    return trait_hints_group_enabled() and trait_hints_wide_enabled()
+
+
+def group_router_timeout():
+    """Hard wall-clock cap for the router call. FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT, default 15 s (1-60)."""
+    return _env_seconds("FINFINDR_TRAIT_HINTS_GROUP_TIMEOUT", GROUP_ROUTER_TIMEOUT_DEFAULT, 1, 60)
+
+
+def group_router_model():
+    """The router uses the identify model (grok-4.7 when configured), never a new provider."""
+    name = (os.environ.get("FINFINDR_TRAIT_HINTS_GROUP_MODEL") or "").strip()
+    if name and _safe_model_name(name):
+        return name
+    models = configured_models()
+    if "grok-4.7" in models:
+        return "grok-4.7"
+    return models[0] if models else "grok-4.7"
+
+
+def group_router_prompt():
+    """Closed body-plan id list. No species or genus names (tested). Exactly one id or unknown."""
+    return "\n".join([
+        GROUP_ROUTER_MARKER,
+        "Look at the animal in this photo. Choose exactly one group id from the closed list below, "
+        "based only on the overall body plan you can see.",
+        "Do not name a species. Do not add any other words.",
+        "",
+        "Closed list:",
+        "- sea_star: arms or rays radiate from a central disc",
+        "- urchin: a rounded or globular spiny body with no arms",
+        "- squirrelfish: a large-eyed, deep-bodied reef fish with a spiny dorsal fin",
+        "- sergeant: a deep, oval reef fish with bold vertical bars",
+        "- chiton: a flattened oval with a row of overlapping shell plates and a surrounding girdle",
+        "- sea_slug: a soft-bodied slug with no external shell",
+        "- nerite: a thick, rounded intertidal snail shell",
+        "- triggerfish: a deep, compressed fish with a small mouth and a stout, lockable first dorsal spine",
+        "- hammerhead: a shark with a wide, flattened, hammer-shaped head",
+        "- sea_turtle: a turtle with flippers",
+        "- manta_devil_ray: a wide, flattened ray with a pair of fins on the head",
+        "- moray: an elongate eel-like fish with no paired fins, often in a hole",
+        "- grouper: a stout fish with a large mouth and thick lips",
+        "- porcupine_burrfish: a rounded fish covered in spines",
+        "- cornet_trumpet: an elongate tubular, or elongate and strongly compressed, body with a long "
+        "snout. A trailing filament on a deep, disc-shaped fish is not this group.",
+        "- unknown: none of the above, the body plan is unclear, or the photo is not a sea animal",
+        "",
+        "If you are not sure, answer unknown.",
+        "Reply with exactly one line, in this format:",
+        "Group id: <one id from the list>",
+    ])
+
+
+_GROUP_ROUTER_LINE = re.compile(r"^(?:group\s*id\s*:\s*)?([a-z_]+)$", re.IGNORECASE)
+
+
+def parse_group_router_reply(text):
+    """Strict: exactly one non-empty line, optionally 'Group id:' then one listed id or 'unknown'.
+
+    Returns (id, ok). Anything else (two lines, extra words, an unlisted word such as 'land',
+    two ids, empty) returns ('unknown', False).
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if len(lines) != 1:
+        return TRAIT_HINT_GROUP_UNKNOWN, False
+    match = _GROUP_ROUTER_LINE.match(lines[0])
+    if not match:
+        return TRAIT_HINT_GROUP_UNKNOWN, False
+    value = match.group(1).lower()
+    if value == TRAIT_HINT_GROUP_UNKNOWN or value in TRAIT_HINT_GROUP_IDS:
+        return value, True
+    return TRAIT_HINT_GROUP_UNKNOWN, False
+
+
+def group_router_added_lines(group_id):
+    """Added hint lines for one router id (for tests and the pre-check)."""
+    block = TRAIT_HINT_GROUP_BLOCKS.get(group_id)
+    if not block:
+        return ()
+    replace_star, extra = block
+    return ((CORTEZ_TRAIT_HINT_STAR_LINE,) if replace_star else ()) + tuple(extra)
+
+
+def _group_router_record(status, group_id, latency_ms, model, timeout_s, reason=""):
+    record = {
+        "id": group_id,
+        "status": status,
+        "latency_ms": latency_ms,
+        "model": model,
+        "timeout_s": timeout_s,
+        "hint_applied": bool(status == "ok" and group_id in TRAIT_HINT_GROUP_BLOCKS),
+    }
+    if reason:
+        record["reason"] = reason
+    return record
+
+
+def _tag_router_timing(timing, status, group_id):
+    if isinstance(timing, dict):
+        timing["router_status"] = status
+        timing["router_id"] = group_id
+
+
+def start_group_router(jpeg_bytes, api_key, lookalikes, request_started):
+    """Start the router in the background (overlaps the species-list load). None when not applicable.
+
+    Never raises. The returned handle is collected by collect_group_router before the
+    identify prompt is built, within the router's hard timeout measured from this start.
+    """
+    if not trait_hints_group_active() or not lookalikes:
+        return None
+    timeout = group_router_timeout()
+    model = group_router_model()
+    handle = {"started": time.perf_counter(), "timeout": timeout, "model": model, "holder": {}, "thread": None,
+              "skip": ""}
+    try:
+        if _time_left(request_started) - GROUP_ROUTER_RESERVE_S < 1.0:
+            handle["skip"] = "no_time"
+            return handle
+
+        def run():
+            try:
+                handle["holder"]["reply"] = _call_vision_model(
+                    jpeg_bytes, group_router_prompt(), model, timeout, api_key, use_cache=False,
+                    role=GROUP_ROUTER_ROLE,
+                )
+            except Exception as exc:  # never let the router break an answer
+                handle["holder"]["reply"] = {"ok": False, "error": f"exception:{type(exc).__name__}"}
+
+        handle["thread"] = _start_thread(run, "finfindr-group-router")
+        handle["jpeg_bytes"] = jpeg_bytes
+    except Exception as exc:
+        handle["skip"] = f"exception:{type(exc).__name__}"
+    return handle
+
+
+def collect_group_router(handle):
+    """Wait for the router up to its hard timeout (from its start). Never raises.
+
+    Sets the per-request hint choice and the meta record. status: ok / timeout / error / bad.
+    """
+    if not handle:
+        return None
+    timeout = float(handle.get("timeout") or GROUP_ROUTER_TIMEOUT_DEFAULT)
+    model = handle.get("model") or ""
+    jpeg_bytes = handle.get("jpeg_bytes") or b""
+
+    def elapsed_ms():
+        return int(round((time.perf_counter() - handle["started"]) * 1000))
+
+    def finish(record):
+        _TRAIT_HINT_GROUP_CHOICE.set(record["id"] if record.get("status") == "ok" else TRAIT_HINT_GROUP_UNKNOWN)
+        _TRAIT_HINT_GROUP_RECORD.set(record)
+        return record
+
+    try:
+        if handle.get("skip") or handle.get("thread") is None:
+            reason = handle.get("skip") or "not_started"
+            status = "timeout" if reason == "no_time" else "error"
+            return finish(_group_router_record(status, TRAIT_HINT_GROUP_UNKNOWN, 0, model, timeout, reason))
+        thread = handle["thread"]
+        remaining = timeout - (time.perf_counter() - handle["started"])
+        thread.join(max(0.0, remaining))
+        if thread.is_alive():
+            elapsed = elapsed_ms()
+            timing = _new_call_timing(jpeg_bytes, model, GROUP_ROUTER_ROLE)
+            timing["ms"] = elapsed
+            timing["error"] = "timeout"
+            _tag_router_timing(timing, "timeout", TRAIT_HINT_GROUP_UNKNOWN)
+            _append_call_timing(timing)
+            return finish(_group_router_record("timeout", TRAIT_HINT_GROUP_UNKNOWN, elapsed, model, timeout, "hard_timeout"))
+        reply = handle["holder"].get("reply") or {"ok": False, "error": "failed"}
+        elapsed = int(reply.get("ms")) if reply.get("ms") is not None else elapsed_ms()
+        if not reply.get("ok"):
+            error = str(reply.get("error") or "failed")
+            status = "timeout" if error == "timeout" else "error"
+            _tag_router_timing(reply.get("timing"), status, TRAIT_HINT_GROUP_UNKNOWN)
+            _retag_recorded_timing(reply.get("timing"))
+            return finish(_group_router_record(status, TRAIT_HINT_GROUP_UNKNOWN, elapsed, model, timeout, error[:40]))
+        group_id, ok = parse_group_router_reply(_extract_text(reply.get("data") or {}))
+        status = "ok" if ok else "bad"
+        _tag_router_timing(reply.get("timing"), status, group_id)
+        _retag_recorded_timing(reply.get("timing"))
+        return finish(_group_router_record(status, group_id, elapsed, model, timeout, "" if ok else "unparseable_reply"))
+    except Exception as exc:
+        return finish(_group_router_record(
+            "error", TRAIT_HINT_GROUP_UNKNOWN, elapsed_ms(), model, timeout, f"exception:{type(exc).__name__}",
+        ))
+
+
+def run_group_router(jpeg_bytes, api_key):
+    """Router only (no identify). Used by the offline-safe pre-check script. Never raises."""
+    handle = {
+        "started": time.perf_counter(), "timeout": group_router_timeout(), "model": group_router_model(),
+        "holder": {}, "thread": None, "skip": "", "jpeg_bytes": jpeg_bytes,
+    }
+    try:
+        def run():
+            try:
+                handle["holder"]["reply"] = _call_vision_model(
+                    jpeg_bytes, group_router_prompt(), handle["model"], handle["timeout"], api_key,
+                    use_cache=False, role=GROUP_ROUTER_ROLE,
+                )
+            except Exception as exc:
+                handle["holder"]["reply"] = {"ok": False, "error": f"exception:{type(exc).__name__}"}
+
+        handle["thread"] = _start_thread(run, "finfindr-group-router")
+    except Exception as exc:
+        handle["skip"] = f"exception:{type(exc).__name__}"
+    return collect_group_router(handle)
+
+
+def _retag_recorded_timing(timing):
+    """Copy router_status / router_id onto the recorded call_timing entry for this router call."""
+    if not isinstance(timing, dict):
+        return
+    bucket = _CALL_TIMING.get()
+    if not bucket:
+        return
+    with bucket["lock"]:
+        for item in reversed(bucket["calls"]):
+            if item.get("role") == GROUP_ROUTER_ROLE:
+                item["router_status"] = timing.get("router_status")
+                item["router_id"] = timing.get("router_id")
+                return
 
 
 EASTERN_PACIFIC_BBOX = (-6.0, -118.0, 33.0, -77.0)
@@ -2432,6 +2757,9 @@ def begin_request_stats():
     stats = {"external_calls": 0, "inat_throttled": 0, "lock": threading.Lock()}
     _REQUEST_STATS.set(stats)
     _CALL_TIMING.set({"lock": stats["lock"], "calls": []})
+    # FF-41 try 2: a reused thread must not carry a router choice from an earlier request.
+    _TRAIT_HINT_GROUP_CHOICE.set(None)
+    _TRAIT_HINT_GROUP_RECORD.set(None)
     return stats
 
 
@@ -3286,6 +3614,10 @@ def _public_call_timing(timing):
         out["error"] = src["error"]
     if src.get("cached"):
         out["cached"] = True
+    if src.get("role") == GROUP_ROUTER_ROLE and "router_status" in src:
+        # FF-41 try 2: router status and id, only on the router entry.
+        out["router_status"] = src.get("router_status")
+        out["router_id"] = src.get("router_id")
     return out
 
 
@@ -3303,6 +3635,11 @@ def _append_call_timing(timing):
         return
     item = _public_call_timing(timing)
     with bucket["lock"]:
+        if item.get("role") == GROUP_ROUTER_ROLE and any(
+            call.get("role") == GROUP_ROUTER_ROLE for call in bucket["calls"]
+        ):
+            # FF-41 try 2: the router was already recorded (hard timeout); drop the late finish.
+            return
         bucket["calls"].append(item)
 
 
@@ -7043,7 +7380,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -7182,6 +7519,9 @@ def flags_snapshot():
         if land_text_guard_enabled():
             # Land text guard: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["LAND_TEXT_GUARD"] = True
+        if trait_hints_group_enabled():
+            # FF-41 try 2: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["TRAIT_HINTS_GROUP"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -7369,6 +7709,10 @@ def stamp_meta(meta, request_started):
     if not nature_data_enabled():
         stamped["nature_data"] = "off"
     stamped.setdefault("call_timing", recorded_call_timing())
+    router_record = _TRAIT_HINT_GROUP_RECORD.get()
+    if router_record is not None and "trait_hints_group" not in stamped:
+        # FF-41 try 2: router id / status / latency. Present only when the router was attempted.
+        stamped["trait_hints_group"] = dict(router_record)
     return stamped
 
 
@@ -7872,12 +8216,18 @@ def _identify_with_nature(
         fg_handle, fg_decision = start_first_guess(
             jpeg_bytes, xai_key, request_started, use_cache=use_cache,
         )
+    # FF-41 try 2: the group router starts now and overlaps the species-list load. None when off.
+    group_router_handle = start_group_router(
+        jpeg_bytes, xai_key, cortez_lookalikes_apply(region, lat, lng), request_started,
+    )
     if nature_off:
         species_payload, list_fetch_ms, list_wait_s, waited_out = _empty_species(), 0, 0, False
     else:
         species_payload, list_fetch_ms, list_wait_s, waited_out = load_species_alongside_model(
             region, lat, lng, mode, exclude_observation
         )
+    if group_router_handle is not None:
+        collect_group_router(group_router_handle)
     species = species_payload.get("species") or []
     locality = locality_text(region, lat, lng, coord_source)
     if location_fallback:
