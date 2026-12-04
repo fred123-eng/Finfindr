@@ -5741,6 +5741,155 @@ def no_name_land_phrase(issue, full_text=""):
     return phrase
 
 
+# --- Land text guard (attempted change, flag-gated, default OFF) -----------------------------------
+# Dog 416601824 in QA's FF-41w run (Dec 4 2026): the model rated the photo "invalid" and gave no
+# scientific name, but its Photo issue / Notes lines said "terrestrial roadside scene", "terrestrial
+# gas-station ... scene" or "land animal". The FF-36 no-name phrase rule reads only the Photo issue
+# line and only its ten contiguous phrases, so those replies fell through to "can't identify".
+# With FINFINDR_LAND_TEXT_GUARD=1 (only when no model named a scientific name) an explicit,
+# unnegated land statement in the Photo issue, Notes or Group lines returns not_marine:
+#   1. "terrestrial" followed, within three words, by a land noun ("terrestrial roadside",
+#      "terrestrial gas-station ... scene", "terrestrial black-and-white mammal").
+#   2. "land animal" / "land mammal" / "land bird" / "land pet".
+#   3. "inland" together with a roadside / gas-station / railroad / pavement / lot word in one clause.
+# It never fires when:
+#   - any model named a scientific name (named rows keep the existing named-genus land table);
+#   - the reply names a marine or coastal animal that sits on land (MARINE_ON_LAND_EXCEPTION_PHRASES,
+#     plus ghost crab, nudibranch, shore fishes, ...);
+#   - a focus line names a marine / coastal habitat (tidal, estuary, mangrove, reef, underwater, ...);
+#   - a focus line denies a land animal ("no land animal", "not terrestrial");
+#   - the cue is negated ("not terrestrial", "non-terrestrial") or qualified ("semi-terrestrial");
+#   - "terrestrial" modifies a lizard, iguana, reptile, crab, turtle, snail or snake;
+#   - the reply calls the subject a fish figurine / toy / carving or not a real animal.
+# "Not a marine animal" alone is still not enough (PO rule, Plan G). No new model call, no prompt
+# change. An authorised eval request may set LAND_TEXT_GUARD=1 for one request (EVAL_OVERRIDE_FLAGS).
+LAND_TEXT_GUARD_FLAG = "FINFINDR_LAND_TEXT_GUARD"
+
+_LTG_LAND_NOUNS = (
+    r"scenes?|roadsides?|road\s+sides?|lots?|settings?|gas[- ]stations?|yards?|gardens?|lawns?|parks?|"
+    r"fields?|mammals?|animals?|pets?|quadrupeds?|canines?|felines?|carnivor(?:e|es|ans?)|dogs?|cats?|birds?"
+)
+_LTG_TERRESTRIAL = re.compile(
+    r"\bterrestrial\b((?:\s+[\w'-]+){0,3}?)\s+(?P<noun>" + _LTG_LAND_NOUNS + r")\b", re.IGNORECASE,
+)
+_LTG_LAND_ANIMAL = re.compile(r"\bland[- ](?:animals?|mammals?|birds?|pets?)\b", re.IGNORECASE)
+_LTG_INLAND_SCENE_WORDS = r"roadsides?|road\s+sides?|gas[- ]stations?|railroads?|railways?|rail\s+crossings?|pavements?|lots?"
+_LTG_INLAND_SCENE = re.compile(
+    r"\binland\b[^.;|]{0,60}\b(?:" + _LTG_INLAND_SCENE_WORDS + r")\b"
+    r"|\b(?:" + _LTG_INLAND_SCENE_WORDS + r")\b[^.;|]{0,60}\binland\b",
+    re.IGNORECASE,
+)
+# A negation word shortly before the cue ("not a terrestrial roadside", "no land animal").
+_LTG_NEGATION = re.compile(
+    r"(?:\bnot\b|\bno\b|\bnever\b|\bisn'?t\b|\baren'?t\b|\bwithout\b|\bnor\b|\bneither\b|\bunlike\b|"
+    r"\brather\s+than\b|\bhardly\b)(?:\s+\w+){0,2}\s*$",
+    re.IGNORECASE,
+)
+# A habitat qualifier glued before "terrestrial"/"inland" ("semi-terrestrial", "coastal inland").
+_LTG_QUALIFIER_BEFORE = re.compile(
+    r"\b(?:semi|non|marine|sea|shore|coastal|aquatic|ocean|intertidal|tidal|beach)[-\s]*$", re.IGNORECASE,
+)
+# A focus line that says there is no land / terrestrial animal. "not inland" alone is not a denial
+# ("inland gas station, not a marine animal" is a land statement).
+_LTG_DENIAL = re.compile(
+    r"\b(?:not|no|never|isn'?t|aren'?t)\b(?:\s+(?!inland\b)\w+){0,3}\s+(?:terrestrial|land)\b",
+    re.IGNORECASE,
+)
+# Marine / coastal habitats in a focus line: the guard does not trust a land cue there.
+_LTG_MARINE_HABITAT = re.compile(
+    r"\b(?:tidal|subtidal|estuar(?:y|ies|ine)|mangroves?|salt\s+marsh(?:es)?|lagoons?|coral\s+reefs?|reefs?|"
+    r"rock\s*pools?|splash\s+zone|surf\s+zone|breakwaters?|jett(?:y|ies)|piers?|docks?|mudflats?|mud\s+flats?|"
+    r"harbou?rs?|marinas?|underwater|salt\s*water|sea\s*water|brackish)\b",
+    re.IGNORECASE,
+)
+# Marine / coastal animals that sit on land, beyond MARINE_ON_LAND_EXCEPTION_PHRASES.
+LAND_TEXT_GUARD_EXTRA_MARINE_PHRASES = (
+    "ghost crab", "crab", "crabs", "nudibranch", "sea slug", "periwinkle", "nerite", "limpet",
+    "shore fish", "tidepool", "tide pool", "intertidal", "haul out", "hauled out", "hauled-out",
+    "basking", "sea bird", "pelagic", "elephant seal", "monk seal",
+)
+# The subject is an object, not an animal: never a land-animal decision.
+LAND_TEXT_GUARD_NOT_REAL_ANIMAL_PHRASES = (
+    "figurine", "toy", "carving", "carved", "sculpture", "statue", "ornament", "decorative model", "decoy",
+    "lure", "not a real animal", "not a living", "painting", "drawing", "illustration", "cartoon",
+    "stuffed", "plush",
+)
+_LTG_EXTRA_MARINE = _phrase_regex(LAND_TEXT_GUARD_EXTRA_MARINE_PHRASES)
+_LTG_NOT_REAL = _phrase_regex(LAND_TEXT_GUARD_NOT_REAL_ANIMAL_PHRASES)
+_LTG_LINE = re.compile(r"^([A-Za-z][A-Za-z 0-9-]{0,30}?)\s*:\s*(.*)$")
+_LTG_CANDIDATE_LABEL = re.compile(r"^(?:candidate|off-?list)\s*\d+$")
+_LTG_FOCUS_LABELS = ("photo issue", "notes", "group")
+
+
+def land_text_guard_enabled():
+    """FINFINDR_LAND_TEXT_GUARD=1 turns the land text guard on. Default OFF."""
+    forced = _eval_forced(LAND_TEXT_GUARD_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(LAND_TEXT_GUARD_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def _ltg_focus_lines(reply):
+    """The Photo issue, Notes and Group lines (wrapped continuation lines joined)."""
+    segments = []
+    for line in _result_lines(reply or "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _LTG_LINE.match(stripped)
+        if match:
+            segments.append([match.group(1).strip().lower(), match.group(2).strip()])
+        elif segments:
+            segments[-1][1] += " " + stripped
+    return [text for label, text in segments if label in _LTG_FOCUS_LABELS and not _LTG_CANDIDATE_LABEL.match(label)]
+
+
+def _ltg_negated_or_qualified(text, start):
+    before = text[max(0, start - 30):start]
+    before = re.split(r"[.;,|]", before)[-1]
+    return bool(_LTG_NEGATION.search(before) or _LTG_QUALIFIER_BEFORE.search(before))
+
+
+def land_text_guard_block(reply):
+    """Why the guard must not fire on this reply ('' when nothing blocks it)."""
+    blob = reply or ""
+    exception = marine_on_land_exception(blob)
+    if exception:
+        return "marine_on_land:" + exception
+    match = _LTG_EXTRA_MARINE.search(blob)
+    if match:
+        return "marine_word:" + match.group(0).lower()
+    match = _LTG_NOT_REAL.search(blob)
+    if match:
+        return "not_real_animal:" + match.group(0).lower()
+    for text in _ltg_focus_lines(blob):
+        match = _LTG_MARINE_HABITAT.search(text)
+        if match:
+            return "marine_habitat:" + match.group(0).lower()
+        match = _LTG_DENIAL.search(text)
+        if match:
+            return "land_denied:" + match.group(0).lower()
+    return ""
+
+
+def land_text_guard_cue(reply):
+    """The first explicit land statement in the Photo issue / Notes / Group lines, else ''.
+
+    Returns '' when the reply carries a marine-on-land exception, a marine word or habitat, denies a
+    land animal, or says the subject is not a real animal. Pure string logic; no network.
+    """
+    if land_text_guard_block(reply):
+        return ""
+    for text in _ltg_focus_lines(reply):
+        for pattern in (_LTG_TERRESTRIAL, _LTG_LAND_ANIMAL, _LTG_INLAND_SCENE):
+            for match in pattern.finditer(text):
+                if _ltg_negated_or_qualified(text, match.start()):
+                    continue
+                return match.group(0).strip()
+    return ""
+
+
 def mark_unlisted_candidates(candidates, species):
     """A medium or low name that is not in the regional list is an off-list proposal."""
     listed = {(item.get("scientific") or "").lower() for item in species or [] if isinstance(item, dict)}
@@ -6894,7 +7043,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -7030,6 +7179,9 @@ def flags_snapshot():
         if trait_hints_wide_enabled():
             # FF-41 widened: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["TRAIT_HINTS_WIDE"] = True
+        if land_text_guard_enabled():
+            # Land text guard: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["LAND_TEXT_GUARD"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -7847,7 +7999,14 @@ def _identify_with_nature(
         not photo_ok and land_not_marine_enabled() and scope_setting() == "marine" and parsed_candidates
         and static_land_genus(parsed_candidates[0].get("scientific_name"))
     )
-    if not photo_ok and not land_named_unusable:
+    # Land text guard (flag, default OFF): a no-name reply (no scientific name from any model) whose
+    # Photo issue / Notes / Group lines carry an explicit land statement is NOT_MARINE, even when the
+    # photo gate says no (for example "tiny"). No lookup is made.
+    land_text_cue = ""
+    if (not parsed_candidates) and land_text_guard_enabled() and scope_setting() == "marine":
+        land_text_cue = land_text_guard_cue(text)
+    land_text_unusable = bool(not photo_ok and land_text_cue)
+    if not photo_ok and not land_named_unusable and not land_text_unusable:
         meta = _identification_meta(
             mode, sent, available, truncated, source, list_fetch_ms, model_ms,
             tokens, token_source, answered, image_px, fallback_used, attempts,
@@ -7880,7 +8039,7 @@ def _identify_with_nature(
         ))
     off_list_proposed = sum(1 for item in parsed_candidates if item.get("off_list"))
     # A land-table name on a poor photo skips the off-list name lookup (no new external call).
-    candidates = list(parsed_candidates) if land_named_unusable else _prepare_off_list_candidates(parsed_candidates, species)
+    candidates = list(parsed_candidates) if (land_named_unusable or land_text_unusable) else _prepare_off_list_candidates(parsed_candidates, species)
     off_list_kept = sum(1 for item in candidates if item.get("off_list"))
     app.logger.info("off_list_proposed=%s off_list_kept=%s", off_list_proposed, off_list_kept)
     # Gate 2. Resolved non-marine ancestry stops. Unresolved ancestry does not.
@@ -7892,7 +8051,12 @@ def _identify_with_nature(
     no_name_phrase = ""
     if (not named) and land_not_marine_enabled() and scope_setting() == "marine":
         no_name_phrase = no_name_land_phrase(photo_issue, text)
-    if taxon_status is False or (taxon_status is None and text_says_not_marine("\n".join([text, photo_issue]))) or no_name_phrase:
+    if (
+        taxon_status is False
+        or (taxon_status is None and text_says_not_marine("\n".join([text, photo_issue])))
+        or no_name_phrase
+        or ((not named) and land_text_cue)
+    ):
         meta = _identification_meta(
             mode, sent, available, truncated, source, list_fetch_ms, model_ms,
             tokens, token_source, answered, image_px, fallback_used, attempts,
@@ -7912,6 +8076,13 @@ def _identify_with_nature(
                 "no_name": True,
                 "via": "terrestrial_phrase",
                 "phrase": no_name_phrase,
+            }
+        elif (not named) and land_text_cue:
+            meta["land_rule"] = {
+                "fired": True,
+                "no_name": True,
+                "via": "land_text_guard",
+                "phrase": land_text_cue,
             }
         if ag_handle is not None:
             meta["agreement_check"] = agreement_skip_meta(ag_handle, "not_marine")

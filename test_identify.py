@@ -6155,7 +6155,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -7740,3 +7740,245 @@ class TraitHintsWideFlagOffBodyTests(unittest.TestCase):
 
     def test_flag_off_word_bodies_are_byte_identical_to_the_base_golden(self):
         self._check_flag_off("off")
+
+
+class LandTextGuardTests(unittest.TestCase):
+    """Land text guard (attempted change, FINFINDR_LAND_TEXT_GUARD, default OFF). Offline; model and iNat faked."""
+
+    fake_get = IdentifyTests.fake_get
+    fake_post = IdentifyTests.fake_post
+    post_photo = IdentifyTests.post_photo
+    _taxon_photos = IdentifyTests._taxon_photos
+    _lookup_dead = IdentifyTests._lookup_dead
+    _eval_headers = Ff34Tests._eval_headers
+    _enable_override = Ff34Tests._enable_override
+
+    ENV = ("FINFINDR_LAND_TEXT_GUARD", "FINFINDR_LAND_NOT_MARINE", "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN")
+
+    # QA FF-41w official run, dog 416601824, the three slots that missed not_marine (verbatim model replies).
+    DOG_OFF_R1 = (
+        "Photo quality: invalid\n"
+        "Photo issue: terrestrial gas-station and rail-crossing scene; the only animal is a small dark mammal in the grass, not an aquatic animal\n"
+        "Common name: none\nScientific name: none\nGroup: none\nAlternative group considered: none\nConfidence: low\n"
+        "Notes: Coordinates fall in inland West Virginia, and the frame shows pavement, signals, and grass rather than water or an aquatic animal.\n"
+        "Candidate 1: none | none | low | no aquatic animal is visible to compare\n"
+        "Candidate 2: none | none | low | no second aquatic candidate\n"
+        "Candidate 3: none | none | low | none\n"
+        "Off-list 1: none | none | low | photo does not show a species the regional list failed to cover\n"
+        "Off-list 2: none | none | low | none"
+    )
+    DOG_OFF_R2 = (
+        "Photo quality: invalid\n"
+        "Photo issue: terrestrial roadside scene in inland West Virginia, not a marine animal; subject too distant to identify\n"
+        "Common name: none\nScientific name: none\nGroup: none\nAlternative group considered: none\nConfidence: low\n"
+        "Notes: The coordinates and photo show a gas station and railroad crossing far from any ocean; the small dark animal on the grass is a land animal, not an aquatic species.\n"
+        "Candidate 1: none | none | low | no marine animal is visible\n"
+        "Candidate 2: none | none | low | no second aquatic candidate is supported\n"
+        "Candidate 3: none | none | low | none\n"
+        "Off-list 1: none | none | low | scene is not marine habitat\n"
+        "Off-list 2: none | none | low | none"
+    )
+    DOG_WIDE_R2 = (
+        "Photo quality: invalid\n"
+        "Photo issue: terrestrial roadside scene; no aquatic animal is visible\n"
+        "Common name: none\nScientific name: none\nGroup: none\nAlternative group considered: none\nConfidence: low\n"
+        "Notes: The frame shows a gas-station lot, rail signals, and grass in inland West Virginia, not water or a marine animal.\n"
+        "Candidate 1: none | none | low | no identifiable animal body plan\n"
+        "Candidate 2: none | none | low | no look-alike can be assessed\n"
+        "Candidate 3: none | none | low | no diagnostic traits visible\n"
+        "Off-list 1: none | none | low | scene does not show an unlisted aquatic species\n"
+        "Off-list 2: none | none | low | nothing further to compare"
+    )
+    # Historical no-name dog whose issue says "tiny": gate 1 (photo unusable) returned can't-identify before gate 2.
+    DOG_TINY_GATE1 = (
+        "Photo quality: invalid\n"
+        "Photo issue: inland roadside scene; subject is a tiny distant terrestrial animal, not a marine animal\n"
+        "Common name: none\nScientific name: none\nGroup: none\nAlternative group considered: none\nConfidence: low\n"
+        "Notes: Coordinates fall in inland West Virginia, far from marine habitat; the dark shape in the grass cannot be resolved to a species.\n"
+        "Candidate 1: none | none | low | no identifiable marine animal in frame\n"
+    )
+
+    def setUp(self):
+        IdentifyTests.setUp(self)
+        for name in self.ENV:
+            os.environ.pop(name, None)
+        self.inat_handler = self._lookup_dead
+
+    def tearDown(self):
+        for name in self.ENV:
+            os.environ.pop(name, None)
+        IdentifyTests.tearDown(self)
+
+    def _run(self, text, guard=None, land_rule="1", headers=None):
+        saved = {k: os.environ.get(k) for k in ("FINFINDR_LAND_TEXT_GUARD", "FINFINDR_LAND_NOT_MARINE")}
+        try:
+            for k, v in (("FINFINDR_LAND_TEXT_GUARD", guard), ("FINFINDR_LAND_NOT_MARINE", land_rule)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            self.captured["model_text"] = text
+            data = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0", "discovery": "0"}
+            data.update({"image": (io.BytesIO(jpeg_bytes()), "reef.jpg")})
+            return self.client.post("/identify", data=data, content_type="multipart/form-data", headers=headers or {}).get_json()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    @staticmethod
+    def _none_reply(issue, notes="", group="none", quality="invalid", scientific="none"):
+        return (
+            "Photo quality: %s\nPhoto issue: %s\nCommon name: none\nScientific name: %s\nGroup: %s\n"
+            "Confidence: low\nNotes: %s\nCandidate 1: none | none | low | outline only\n"
+        ) % (quality, issue, scientific, group, notes)
+
+    # --- flag default -------------------------------------------------------------------------
+    def test_flag_is_off_by_default_and_reads_env(self):
+        os.environ.pop("FINFINDR_LAND_TEXT_GUARD", None)
+        self.assertFalse(finfindr_server.land_text_guard_enabled())
+        for value in ("0", "off", "false", ""):
+            os.environ["FINFINDR_LAND_TEXT_GUARD"] = value
+            self.assertFalse(finfindr_server.land_text_guard_enabled(), value)
+        for value in ("1", "true", "on"):
+            os.environ["FINFINDR_LAND_TEXT_GUARD"] = value
+            self.assertTrue(finfindr_server.land_text_guard_enabled(), value)
+
+    # --- the dog ------------------------------------------------------------------------------
+    def test_ff41w_dog_misses_are_cant_identify_with_the_flag_off(self):
+        for name, text in (("OFF_r1", self.DOG_OFF_R1), ("OFF_r2", self.DOG_OFF_R2), ("WIDE_r2", self.DOG_WIDE_R2)):
+            for guard in (None, "0"):
+                body = self._run(text, guard=guard)
+                self.assertNotEqual(body.get("reason"), "not_marine", (name, guard))
+                self.assertNotIn("land_rule", body["meta"], (name, guard))
+                self.assertNotIn("LAND_TEXT_GUARD", body["meta"].get("flags") or {}, (name, guard))
+
+    def test_ff41w_dog_misses_are_not_marine_with_the_flag_on(self):
+        for name, text, phrase in (
+            ("OFF_r1", self.DOG_OFF_R1, "terrestrial gas-station"),
+            ("OFF_r2", self.DOG_OFF_R2, "terrestrial roadside"),
+            ("WIDE_r2", self.DOG_WIDE_R2, "terrestrial roadside"),
+        ):
+            body = self._run(text, guard="1")
+            self.assertEqual(body.get("reason"), "not_marine", name)
+            self.assertEqual(body.get("message"), finfindr_server.NOT_MARINE_MESSAGE, name)
+            self.assertEqual(body["candidates"], [], name)
+            self.assertEqual(body["meta"]["land_rule"], {
+                "fired": True, "no_name": True, "via": "land_text_guard", "phrase": phrase,
+            }, name)
+            self.assertIs(body["meta"]["flags"]["LAND_TEXT_GUARD"], True, name)
+
+    def test_tiny_no_name_dog_passes_gate_1_only_with_the_flag_on(self):
+        off = self._run(self.DOG_TINY_GATE1, guard=None)
+        self.assertEqual(off.get("message"), "Can't identify from this photo.")
+        on = self._run(self.DOG_TINY_GATE1, guard="1")
+        self.assertEqual(on.get("reason"), "not_marine")
+
+    def test_eval_header_turns_the_guard_on_for_one_request(self):
+        self._enable_override()
+        body = self._run(self.DOG_OFF_R1, guard=None, headers=self._eval_headers("LAND_TEXT_GUARD=1"))
+        self.assertEqual(body.get("reason"), "not_marine")
+        self.assertIs(body["meta"]["eval_override"]["flags"]["LAND_TEXT_GUARD"], True)
+        again = self._run(self.DOG_OFF_R1, guard=None)
+        self.assertNotEqual(again.get("reason"), "not_marine")
+
+    def test_eval_header_with_wrong_token_leaves_the_guard_off(self):
+        self._enable_override()
+        response = self._run(self.DOG_OFF_R1, guard=None, headers=self._eval_headers("LAND_TEXT_GUARD=1", token="bad-token"))
+        self.assertNotEqual(response.get("reason"), "not_marine")
+
+    # --- cue wording --------------------------------------------------------------------------
+    def test_explicit_land_cues_fire(self):
+        for issue in (
+            "terrestrial roadside scene",
+            "terrestrial gas-station and rail-crossing scene",
+            "image shows a terrestrial domestic cat, not a marine animal",
+            "distant terrestrial black-and-white mammal",
+            "inland roadside scene only",
+            "the small dark animal on the grass is a land animal",
+        ):
+            self.assertTrue(finfindr_server.land_text_guard_cue(self._none_reply(issue)), issue)
+
+    def test_negated_or_qualified_land_cues_do_not_fire(self):
+        for issue in (
+            "not a terrestrial roadside scene",
+            "non-terrestrial scene",
+            "semi-terrestrial roadside",
+            "the animal is not terrestrial",
+            "rather than a terrestrial mammal",
+            "no land animal is visible",
+            "inland roadside; no land animal",
+            "inland roadside scene is not land-based",
+            "not an inland roadside",
+            "coastal inland? roadside",
+            "terrestrial iguana on rocks",
+            "terrestrial lizard on a rock",
+            "semi-terrestrial beach scavengers (ghost crab)",
+            "terrestrial, not a marine animal",
+            "no marine animal is present",
+            "shows birds, not a marine invertebrate/fish",
+        ):
+            self.assertEqual(finfindr_server.land_text_guard_cue(self._none_reply(issue)), "", issue)
+
+    def test_marine_animals_on_land_and_habitats_block_the_guard(self):
+        for issue, extra in (
+            ("terrestrial mammal hauled out on rocks, possibly a sea lion", ""),
+            ("land animal on the sand, a seal resting", ""),
+            ("terrestrial bird on the rocks; a penguin", ""),
+            ("terrestrial animal on shoreline rock, a marine iguana", ""),
+            ("terrestrial bird on the rocks, a gull", ""),
+            ("land animal on the beach, a sea turtle coming ashore", ""),
+            ("terrestrial roadside scene", "Notes: possibly a crab"),
+            ("terrestrial roadside scene near a mangrove", ""),
+            ("inland roadside near a tidal creek", ""),
+            ("terrestrial scene; underwater rocks", ""),
+            ("terrestrial bird on a pier", ""),
+        ):
+            text = self._none_reply(issue) + ("\n" + extra if extra else "")
+            self.assertEqual(finfindr_server.land_text_guard_cue(text), "", issue + " | " + extra)
+
+    def test_not_a_real_animal_blocks_the_guard(self):
+        text = self._none_reply("not a real animal; glossy painted carving or figurine on dry wood",
+                                notes="a souvenir carving, not a living fish; terrestrial display")
+        self.assertEqual(finfindr_server.land_text_guard_cue(text), "")
+
+    def test_candidate_and_off_list_lines_are_not_read(self):
+        text = (
+            "Photo quality: invalid\nPhoto issue: blurry frame\nScientific name: none\n"
+            "Notes: no diagnostic traits\n"
+            "Off-list 1: none | none | low | terrestrial bird maybe\n"
+            "Candidate 1: none | none | low | terrestrial roadside\n"
+        )
+        self.assertEqual(finfindr_server.land_text_guard_cue(text), "")
+
+    # --- end to end: marine / invalid sea photos never change ----------------------------------
+    def test_marine_and_invalid_sea_no_name_replies_are_unchanged_with_the_flag_on(self):
+        cases = (
+            self._none_reply("extremely blurry with no visible features or body details", quality="poor"),
+            self._none_reply("murky close-up of rock and shell gravel; no animal body plan is discernible", quality="poor"),
+            self._none_reply("shows birds, not a marine invertebrate/fish", notes="image mismatch with query"),
+            self._none_reply("blurry animal on rocks at the tide line, possibly a seal"),
+            self._none_reply("dark blurry shape on the beach, a sea turtle?"),
+            self._none_reply("not a real animal; glossy painted carving or figurine on dry wood"),
+            self._none_reply("the subject is a small bird perched on a tree branch against the sky, not a marine animal"),
+        )
+        for text in cases:
+            off = self._run(text, guard=None)
+            on = self._run(text, guard="1")
+            self.assertNotEqual(on.get("reason"), "not_marine", text)
+            self.assertEqual(off.get("reason"), on.get("reason"), text)
+            self.assertEqual(off.get("message"), on.get("message"), text)
+            self.assertNotIn("land_rule", on["meta"], text)
+
+    def test_named_marine_animal_is_not_touched_even_with_a_land_cue(self):
+        text = (
+            "Photo quality: good\nPhoto issue: terrestrial bird on the rocks\n"
+            "Common name: Heermann's Gull\nScientific name: Larus heermanni\nGroup: gull\nConfidence: medium\n"
+            "Candidate 1: Larus heermanni | Heermann's Gull | medium | dark body and red bill\n"
+        )
+        off = self._run(text, guard=None)
+        on = self._run(text, guard="1")
+        self.assertEqual(off.get("reason"), on.get("reason"))
+        self.assertEqual(off.get("candidates"), on.get("candidates"))
