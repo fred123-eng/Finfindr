@@ -8033,8 +8033,12 @@ def build_feature_meta(c):
     accept_changed = bool(likely_pass and not c.get("strict_pass") and c["accept_before"]["certainty"] != "confident")
     features["verify_accept_likely"] = _feature(
         c["accept_on"], likely_pass, accept_changed, c["accept_before"],
-        dict(c["accept_before"], certainty="confident") if (accept_changed or c.get("verified_id")) else c["accept_before"],
-        "likely_reply_names_leader" if likely_pass else ("strict_pass" if c.get("strict_pass") else "not_verified"),
+        c["final"] if c.get("promotion_blocked") else (
+            dict(c["accept_before"], certainty="confident") if (accept_changed or c.get("verified_id")) else c["accept_before"]
+        ),
+        "confident_promotion_blocked_uncertain_identify" if c.get("promotion_blocked") else (
+            "likely_reply_names_leader" if likely_pass else ("strict_pass" if c.get("strict_pass") else "not_verified")
+        ),
     )
     return features
 
@@ -8855,6 +8859,33 @@ def _identify_with_nature(
         ))
     # Gate 3. Confidence is decided only from here on.
     leading_before_verify = candidates[0]["scientific_name"] if candidates else ""
+    # Save the identify pass: verification can reorder candidates and lower their confidence.
+    identify_uncertain_values = ("low", "unsure", "uncertain")
+    identify_confidence_before_verify = {
+        (item.get("scientific_name") or "").lower(): str(item.get("confidence") or "").strip().lower()
+        for item in candidates
+    }
+    identify_uncertain = certainty_for(candidates, None) == "unsure" or (
+        bool(candidates)
+        and identify_confidence_before_verify.get(leading_before_verify.lower()) in identify_uncertain_values
+    )
+    # The parser stores unknown confidence words as "medium"; keep an explicit unsure.
+    raw_identify = _result_lines(text or "")
+    raw_overall = (_field_value(raw_identify, "Confidence") or "").strip().lower()
+    if raw_overall in identify_uncertain_values:
+        identify_uncertain = True
+    for line in raw_identify.split("\n"):
+        stripped = line.strip()
+        match = _OFFLIST_LINE.match(stripped) or _CANDIDATE_LINE.match(stripped)
+        if not match:
+            continue
+        parts = [part.strip() for part in match.group(1).split("|")]
+        if len(parts) > 2 and parts[2].lower() in ("unsure", "uncertain"):
+            raw_name = (exact_scientific_name(parts[0]) or "").lower()
+            if raw_name in identify_confidence_before_verify:
+                identify_confidence_before_verify[raw_name] = "unsure"
+                if raw_name == leading_before_verify.lower():
+                    identify_uncertain = True
     verify_used = False
     verify_attempted = False
     verify_ms = 0
@@ -9314,7 +9345,23 @@ def _identify_with_nature(
     verified_id = bool((strict_pass or likely_pass) and not no_match)
     meta_pass_via = "confident" if strict_pass else ("likely" if likely_pass else "")
     instr["accept_before"] = _answer_snapshot(shown, certainty)
-    if verified_id and not no_match:
+    promotion_blocked = bool(
+        verified_id and not no_match and (
+            identify_uncertain
+            or (shown and identify_confidence_before_verify.get(
+                (shown[0].get("scientific_name") or "").lower()
+            ) in identify_uncertain_values)
+        )
+    )
+    instr["promotion_blocked"] = promotion_blocked
+    if promotion_blocked:
+        # A passing verification does not make a low or unsure identify pass confident.
+        certainty = "unsure" if identify_uncertain else cap_certainty(certainty, "likely")
+        for item in shown[:1]:
+            if item.get("confidence") == "high":
+                item["confidence"] = "medium"
+        evidence.append("confident_promotion_blocked_uncertain_identify")
+    elif verified_id and not no_match:
         certainty = "confident"
         for item in shown[:1]:
             item["confidence"] = "high"

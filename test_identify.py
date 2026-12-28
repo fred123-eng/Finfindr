@@ -1500,6 +1500,109 @@ class IdentifyTests(unittest.TestCase):
         )
 
 
+    def _promotion_case(self, identify, verify, discovery="0"):
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+        finfindr_server.clear_model_cache()
+
+        def handler(url, params):
+            if "taxa" in url:
+                return FakeResponse({"results": [{
+                    "name": params.get("q") or "Zebrasoma xanthurum",
+                    "rank": "species",
+                    "preferred_common_name": "Yellowtail tang",
+                    "default_photo": {
+                        "id": 4,
+                        "url": "https://inaturalist-open-data.s3.amazonaws.com/photos/4/square.jpg",
+                        "attribution": "Riley Example",
+                        "license_code": "cc-by",
+                    },
+                }]})
+            if "observations" in url and str(params.get("per_page")) == "1":
+                return FakeResponse({"total_results": 4, "results": []})
+            return None
+
+        self.inat_handler = handler
+        self.captured["model_text"] = (
+            "Photo quality: good\n"
+            "Common name: Yellowtail tang\n"
+            "Scientific name: Zebrasoma xanthurum\n"
+            f"Confidence: {identify}\n"
+            f"Candidate 1: Zebrasoma xanthurum | Yellowtail tang | {identify} | bright yellow tail\n"
+        )
+        self.captured["verify_text"] = (
+            f"Decision: Zebrasoma xanthurum\nCertainty: {verify}\nTrait: bright yellow tail\n"
+        )
+        response = self.post_photo(lat="24.2", lng="-110.3", debug="1", discovery=discovery, nocache="1")
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertTrue(body["meta"]["verify_used"])
+        self.assertTrue(body["meta"]["verify_succeeded"])
+        return body
+
+    def _assert_promotion_blocked(self, body):
+        self.assertNotEqual(body["certainty"], "confident")
+        self.assertNotEqual(body["candidates"][0]["confidence"], "high")
+        self.assertNotIn("Confidence: high", body["result_text"])
+        self.assertIn("confident_promotion_blocked_uncertain_identify", body["meta"]["evidence"])
+
+    def test_obs413736983_low_identify_likely_verify_stays_unsure(self):
+        """Recorded Dec 20 smoke-check replies for v2__chromolaichma-dalli__obs413736983.jpg."""
+        self._promotion_case("low", "likely")
+        base_handler = self.inat_handler
+
+        def handler(url, params):
+            if "observations" in url and str(params.get("per_page")) == "1":
+                return FakeResponse({"total_results": 0, "results": []})
+            return base_handler(url, params)
+
+        self.inat_handler = handler
+        self.captured["model_text"] = "Photo quality: good\nPhoto issue: none\nCommon name: Sea hare (likely a Aplysia or similar, but this photo shows a dorid-like body) – best match: Gray-brown dorid with red-tipped gills\nScientific name: Dendrodoris krebsii\nGroup: Molluscs (sea slug, nudibranch)\nAlternative group considered: Flatworm (polyclad)\nConfidence: low\nNotes: Dorid nudibranchs breathe through a rosette of gills on the back, which they can retract when disturbed. Dendrodoris species are also unusual because they have no radula.\nCandidate 1: Dendrodoris krebsii | Krebs' dendrodorid | low | Mottled gray-brown mantle with dark speckles and a red-orange margin, with a rosette of cream gills tipped in red\nCandidate 2: Chromolaichma sedna | Red-tipped Sea Goddess | low | Has red-tipped gills, but its body is smoother and more sea-goddess-like rather than heavily mottled\nCandidate 3: Felimare californiensis | California Chromodorid | low | Dark blue mantle with yellow spots, which this animal lacks\nOff-list 1: Dendrodoris krebsii | Krebs' dendrodorid | low | Mottled brownish mantle with an orange-red edge and red-tipped gills, a Panamic species\nOff-list 2: Doriopsilla janaina | Janaina's dorid | low | Mottled dorid with a soft body and a rosette of gills, found in the eastern Pacific"
+        self.captured["verify_text"] = "Decision: Dendrodoris krebsii\nCertainty: likely\nTrait: The mantle is mottled gray-brown with dark speckles and a thin orange-red edge. A rosette of cream gills tipped in red-orange sits at the front. The body is oval and firm-looking with a rough, tuberculate texture, and the rhinophores appear to be tipped in orange-red.\n\nReason: The mottled, speckled mantle and red-tipped gills match Dendrodoris krebsii and rule out the blue-and-yellow Felimare californiensis. Chromolaichma sedna has a smooth, pale body, so it does not fit either. The main runner-up is Doriopsilla janaina, which is also a mottled dorid with a gill rosette. However, D. janaina is typically orange with darker papillae and has no red-tipped gills, while this animal is gray-brown with red-tipped gills. The photo is small and the animal looks somewhat odd, with a stretched front end, so D. janaina is not fully excluded."
+        finfindr_server._PHOTO_CACHE.clear()
+        finfindr_server._INAT_JSON_CACHE.clear()
+        finfindr_server.clear_model_cache()
+        with patch("finfindr_server.external_range_evidence", return_value={"state": "known", "source": "OBIS"}):
+            response = self.post_photo(
+                region="sea-of-cortez", lat="26.1102305", lng="-111.2811883333",
+                debug="1", nocache="1", exclude_observation_id="413736983",
+            )
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Dendrodoris krebsii")
+        self.assertEqual(body["candidates"][0]["proposed_by"][0]["confidence"], "low")
+        self.assertEqual(body["meta"]["verify_certainty"], "likely")
+        self.assertTrue(body["meta"]["verify_succeeded"])
+        self.assertEqual(body["meta"]["verify_pass_via"], "likely")
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["candidates"][0]["confidence"], "low")
+        self._assert_promotion_blocked(body)
+
+    def test_low_identify_is_not_promoted_by_passing_verification(self):
+        for verify in ("likely", "confident"):
+            with self.subTest(verify=verify):
+                body = self._promotion_case("low", verify)
+                self._assert_promotion_blocked(body)
+                self.assertEqual(body["certainty"], "unsure")
+                self.assertEqual(body["candidates"][0]["confidence"], "low")
+                self.assertEqual(body["meta"]["verify_pass_via"], verify)
+
+    def test_unsure_identify_is_not_promoted_by_passing_verification(self):
+        for verify in ("confident", "likely"):
+            with self.subTest(verify=verify):
+                body = self._promotion_case("unsure", verify)
+                self._assert_promotion_blocked(body)
+
+    def test_high_and_medium_identify_still_promoted_by_passing_verification(self):
+        for identify in ("high", "medium"):
+            for verify in ("confident", "likely"):
+                with self.subTest(identify=identify, verify=verify):
+                    body = self._promotion_case(identify, verify)
+                    self.assertEqual(body["certainty"], "confident")
+                    self.assertEqual(body["candidates"][0]["confidence"], "high")
+                    self.assertEqual(body["meta"]["verify_pass_via"], verify)
+                    self.assertNotIn("confident_promotion_blocked_uncertain_identify", body["meta"]["evidence"])
+
     def test_discovery_stays_on_when_the_host_does_not_set_it(self):
         os.environ.pop("FINFINDR_DISCOVERY", None)
         self.assertTrue(finfindr_server.discovery_enabled(False, None))
