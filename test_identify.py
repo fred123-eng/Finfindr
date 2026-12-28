@@ -6258,7 +6258,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -9094,3 +9094,798 @@ class AnthropicProviderTests(Ff47GoldenBase):
         )
         self.assertIsNone(finfindr_server._anthropic_image_block("http://insecure.example/x.jpg"))
         self.assertIsNone(finfindr_server._anthropic_image_block(""))
+
+
+# --- Idea 7 (attempted change): reference-image verify, default OFF ---------------------
+IDEA7_GOLDEN = Path(__file__).resolve().parent / "testdata" / "idea7_flag_off_golden.json"
+IDEA7_MISSING = object()
+IDEA7_REJECTED = [
+    "cc-by-nc", "cc-by-sa", "cc-by-nd", "cc-by-nc-sa", "cc-by-nc-nd",
+    "CC-BY-NC", None, "", " ", "all-rights-reserved", "all rights reserved",
+    "cc", "by", "cc0-1.0", "cc-by-4.0", "CC BY", " cc0", "cc-by ", "cc0,cc-by",
+    "https://creativecommons.org/licenses/by/4.0/", 0, False, [], {},
+]
+
+
+def idea7_photo(pid, license_code="cc0"):
+    photo = {
+        "id": pid,
+        "url": f"https://inaturalist-open-data.s3.amazonaws.com/photos/{pid}/square.jpg",
+        "attribution": "Test photographer",
+    }
+    if license_code is not IDEA7_MISSING:
+        photo["license_code"] = license_code
+    return photo
+
+
+def idea7_reply(decision="clear_mismatch", **changes):
+    data = {
+        "decision": decision,
+        "basis": "diagnostic_trait",
+        "decisive": True,
+        "visible_in_both": True,
+        "trait_type": "morphology",
+        "diagnostic_trait": "carapace shape",
+        "user_observation": "narrow elongated carapace",
+        "reference_observation": "broad rounded carapace",
+        "compared_references": [1],
+    }
+    data.update(changes)
+    return json.dumps(data)
+
+
+class RefVerifyTests(Ff47GoldenBase):
+    BASE = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0",
+            "discovery": "0", "model": "grok-4.7", "nocache": "1"}
+
+    def setUp(self):
+        Ff47GoldenBase.setUp(self)
+        self.rv_env = patch.dict(os.environ, {})
+        self.rv_env.start()
+        for name in ("FINFINDR_REF_VERIFY", "FINFINDR_REF_VERIFY_VARIANT", "FINFINDR_REF_VERIFY_MAX_PHOTOS",
+                     "FINFINDR_ANTHROPIC", "FINFINDR_EVAL_OVERRIDE", "FINFINDR_EVAL_TOKEN"):
+            os.environ.pop(name, None)
+        self.rv_photos = [idea7_photo(101, "cc0")]
+        self.rv_obs_license = "cc-by-nc"
+        self.rv_taxa = None
+        self.rv_fetch_error = None
+        self.rv_text = idea7_reply()
+        self.rv_status = 200
+        self.rv_error = None
+        self.rv_posts = []
+        self.rv_gets = []
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.inat_handler = self.rv_inat
+
+    def tearDown(self):
+        try:
+            Ff47GoldenBase.tearDown(self)
+        finally:
+            self.rv_env.stop()
+
+    def rv_inat(self, url, params):
+        is_obs = url == finfindr_server._OBS_URL and "photo_license" in params
+        is_taxa = url == finfindr_server._TAXA_URL
+        if not (is_obs or is_taxa):
+            return None
+        with self._calls_lock:
+            self.rv_gets.append((url, dict(params)))
+        if self.rv_fetch_error is not None and getattr(self, "rv_active", False):
+            if isinstance(self.rv_fetch_error, int):
+                return FakeResponse({"error": "upstream"}, status=self.rv_fetch_error)
+            raise self.rv_fetch_error
+        if is_obs:
+            name = params["taxon_name"]
+            if name == "Grapsus grapsus" or name == "Zebrasoma xanthurum":
+                photos = self.rv_photos
+                obs_id = 9001
+            else:
+                offset = 200 if name == "Pachygrapsus socius" else 300
+                photos = [idea7_photo(offset, "cc-by")]
+                obs_id = 9000 + offset
+            return FakeResponse({"results": [{
+                "id": obs_id,
+                "license_code": self.rv_obs_license,
+                "quality_grade": "research",
+                "taxon": {"name": name},
+                "photos": photos,
+            }]})
+        if self.rv_taxa is not None:
+            return FakeResponse({"results": [self.rv_taxa]})
+        return FakeResponse({"results": []})
+
+    def fake_post(self, url, json=None, **kwargs):
+        content = []
+        if isinstance(json, dict) and json.get("input"):
+            content = json["input"][0].get("content") or []
+        prompt = next((part.get("text", "") for part in content if part.get("type") == "input_text"), "")
+        if prompt.startswith(finfindr_server.REF_VERIFY_MARKER):
+            with self._calls_lock:
+                self.rv_posts.append({"url": url, "json": json, "timeout": kwargs.get("timeout")})
+            if self.rv_error is not None:
+                raise self.rv_error
+            return FakeResponse({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": self.rv_text}]}],
+                "usage": {"input_tokens": 3000, "output_tokens": 500},
+            }, status=self.rv_status)
+        return Ff47GoldenBase.fake_post(self, url, json=json, **kwargs)
+
+    def run_rv(self, on=True, headers=None, **fields):
+        finfindr_server._INAT_JSON_CACHE.clear()
+        finfindr_server.clear_persisted_caches()
+        finfindr_server._PHOTO_CACHE.clear()
+        if on is None:
+            os.environ.pop("FINFINDR_REF_VERIFY", None)
+        else:
+            os.environ["FINFINDR_REF_VERIFY"] = "1" if on else "0"
+        data = {"image": (io.BytesIO(jpeg_bytes()), "reef.jpg"), "sync": "1"}
+        data.update(self.BASE)
+        data.update(fields)
+        return self.client.post("/identify", data=data, content_type="multipart/form-data", headers=headers or {})
+
+    def sent_refs(self):
+        out = []
+        for post in self.rv_posts:
+            images = [p for p in post["json"]["input"][0]["content"] if p.get("type") == "input_image"]
+            out.extend(p["image_url"] for p in images[1:])
+        return out
+
+    def assert_same_answer(self, before, after):
+        for key in ("certainty", "candidates", "result_text", "discovery", "photo_quality"):
+            self.assertEqual(before.get(key), after.get(key), key)
+
+    def test_idea7_default_off_and_allowlist(self):
+        self.assertFalse(finfindr_server.ref_verify_enabled())
+        self.assertIn("REF_VERIFY", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        self.assertNotIn("REF_VERIFY", finfindr_server.flags_snapshot())
+        for value in ("", "0", "false", "off", "no", "invalid"):
+            os.environ["FINFINDR_REF_VERIFY"] = value
+            self.assertFalse(finfindr_server.ref_verify_enabled(), value)
+        os.environ["FINFINDR_REF_VERIFY"] = "1"
+        self.assertTrue(finfindr_server.ref_verify_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["REF_VERIFY"], True)
+        self.assertEqual(finfindr_server.ref_verify_config(), {"variant": 1, "max_photos": 1, "lookalikes_only": False})
+
+    def test_idea7_flag_off_does_no_reference_work(self):
+        for on in (None, False):
+            os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+            with patch("finfindr_server.run_ref_verify", side_effect=AssertionError("must not run")):
+                body = self.run_rv(on=on).get_json()
+            self.assertNotIn("ref_verify", body["meta"])
+            self.assertNotIn("REF_VERIFY", body["meta"]["flags"])
+        self.assertEqual(self.rv_posts, [])
+        self.assertEqual([g for g in self.rv_gets if "photo_license" in g[1]], [])
+
+    def test_idea7_flag_off_matches_current_staging_golden(self):
+        golden = json.loads(IDEA7_GOLDEN.read_text(encoding="utf-8"))
+        for value in (None, "0"):
+            if value is None:
+                os.environ.pop("FINFINDR_REF_VERIFY", None)
+            else:
+                os.environ["FINFINDR_REF_VERIFY"] = value
+            os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+            self.inat_handler = None
+            current = idea7_flag_off_scenarios(self)
+            self.assertEqual(json.dumps(current, sort_keys=True), json.dumps(golden, sort_keys=True))
+
+    def test_idea7_each_license_code_on_observation_photos(self):
+        for code in ("cc0", "cc-by", "CC0", "CC-BY", "Cc-By"):
+            with self.subTest(allowed=code):
+                self.rv_posts.clear()
+                self.rv_photos = [idea7_photo(101, code)]
+                body = self.run_rv().get_json()
+                self.assertEqual(len(self.rv_posts), 1)
+                self.assertEqual(body["meta"]["ref_verify"]["references"][0]["license_code"], code.lower())
+        before = self.run_rv(on=False).get_json()
+        for code in IDEA7_REJECTED + [IDEA7_MISSING]:
+            with self.subTest(rejected=repr(code)):
+                self.rv_posts.clear()
+                self.rv_obs_license = "cc0"  # parent license must never grant permission
+                self.rv_photos = [idea7_photo(101, code)]
+                body = self.run_rv().get_json()
+                self.assertEqual(self.rv_posts, [])
+                self.assertEqual(body["meta"]["ref_verify"]["reason"], "no_licensed_reference")
+                self.assert_same_answer(before, body)
+
+    def test_idea7_each_license_code_on_taxa_fallback(self):
+        self.rv_photos = []
+        for location in ("taxon_photos", "default_photo"):
+            for code in ["cc0", "CC-BY"] + IDEA7_REJECTED + [IDEA7_MISSING]:
+                with self.subTest(location=location, code=repr(code)):
+                    self.rv_posts.clear()
+                    photo = idea7_photo(501, code)
+                    taxon = {"name": "Grapsus grapsus", "rank": "species", "license_code": "cc0"}
+                    if location == "taxon_photos":
+                        taxon["taxon_photos"] = [{"photo": photo, "license_code": "cc0", "observation_id": 77}]
+                    else:
+                        taxon["default_photo"] = photo
+                    self.rv_taxa = taxon
+                    body = self.run_rv().get_json()
+                    allowed = isinstance(code, str) and code.lower() in ("cc0", "cc-by")
+                    self.assertEqual(len(self.rv_posts), 1 if allowed else 0)
+                    if not allowed:
+                        self.assertEqual(body["meta"]["ref_verify"]["reason"], "no_licensed_reference")
+
+    def test_idea7_mixed_photos_filter_before_selecting(self):
+        self.rv_photos = [
+            idea7_photo(1, "cc-by-nc"), idea7_photo(2, None), idea7_photo(3, "cc-by-sa"),
+            idea7_photo(4, "cc-by"), idea7_photo(5, "cc0"), idea7_photo(6, "cc-by-nd"),
+        ]
+        body = self.run_rv().get_json()
+        self.assertEqual(self.sent_refs(), ["https://inaturalist-open-data.s3.amazonaws.com/photos/4/medium.jpg"])
+        self.assertEqual(body["meta"]["ref_verify"]["filter"]["license_rejected"], 4)
+        self.rv_posts.clear()
+        os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+        body = self.run_rv().get_json()
+        refs = body["meta"]["ref_verify"]["references"]
+        self.assertEqual(len(refs), 4)
+        self.assertTrue(all(ref["license_code"] in ("cc0", "cc-by") for ref in refs))
+        self.assertEqual({ref["photo_id"] for ref in refs}, {4, 5, 200, 300})
+
+    def test_idea7_final_send_rechecks_license(self):
+        bad = {"url": "https://example.invalid/a.jpg", "license_code": "cc-by-nc"}
+        result = finfindr_server._ref_verify_grok(jpeg_bytes(), "REF_VERIFY_CHECK", [bad], 5, "test-key")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "license_rejected")
+        self.assertEqual(self.rv_posts, [])
+
+    def test_idea7_clear_mismatch_downgrades_with_verify_off(self):
+        before = self.run_rv(on=False).get_json()
+        self.assertEqual(before["certainty"], "likely")
+        self.captured["all_posts"] = []
+        response = self.run_rv()
+        body = response.get_json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(
+            [c["scientific_name"] for c in body["candidates"]],
+            [c["scientific_name"] for c in before["candidates"]],
+        )
+        self.assertEqual(body["candidates"][0]["confidence"], "low")
+        self.assertIn("Confidence: low", body["result_text"])
+        self.assertEqual(body["meta"]["verify_skipped"], "disabled")
+        self.assertFalse(body["meta"]["verify_used"])
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual((rv["outcome"], rv["reason"], rv["variant"]), ("downgraded", "clear_diagnostic_mismatch", 1))
+        self.assertEqual(body["meta"]["answer_final"]["certainty"], "unsure")
+        self.assertEqual(len(self.rv_posts), 1)
+        self.assertEqual(len(self.captured["all_posts"]), 1)  # original identify only
+        post = self.rv_posts[0]
+        self.assertEqual(post["url"], "https://api.x.ai/v1/responses")
+        self.assertEqual(post["json"]["model"], "grok-4.7")
+        content = post["json"]["input"][0]["content"]
+        self.assertTrue(content[0]["image_url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(len([p for p in content if p["type"] == "input_image"]), 2)
+        query = [g[1] for g in self.rv_gets if "photo_license" in g[1]][0]
+        self.assertEqual(query["taxon_name"], "Grapsus grapsus")
+        self.assertEqual(query["photo_license"], "cc0,cc-by")
+        self.assertLessEqual(post["timeout"], 180)
+
+    def test_idea7_non_decisive_replies_leave_answer_unchanged(self):
+        before = self.run_rv(on=False).get_json()
+        replies = [
+            idea7_reply("match", certainty="confident"),
+            idea7_reply("unclear"),
+            idea7_reply(basis="image_conditions"),
+            idea7_reply(basis="uncertain"),
+            idea7_reply(decisive=False),
+            idea7_reply(decisive="true"),
+            idea7_reply(visible_in_both=False),
+            idea7_reply(trait_type="none"),
+            idea7_reply(diagnostic_trait=""),
+            idea7_reply(diagnostic_trait="lighting"),
+            idea7_reply(user_observation="blurry shape"),
+            idea7_reply(reference_observation="different angle"),
+            idea7_reply(user_observation="possibly narrow"),
+            idea7_reply(compared_references=[]),
+            idea7_reply(compared_references=[True]),
+            idea7_reply("uncertain"),
+            idea7_reply("mismatch"),
+            "", "not json", "[]", "null",
+            '{"decision":"match","decision":"clear_mismatch"}',
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply):
+                self.rv_text = reply
+                body = self.run_rv().get_json()
+                self.assert_same_answer(before, body)
+                self.assertEqual(body["meta"]["ref_verify"]["outcome"], "unchanged")
+
+    def test_idea7_model_errors_fail_open_without_retry(self):
+        before = self.run_rv(on=False).get_json()
+        for status in (400, 401, 429, 500, 503):
+            with self.subTest(status=status):
+                self.rv_posts.clear()
+                self.rv_status = status
+                response = self.run_rv()
+                body = response.get_json()
+                self.assertEqual(response.status_code, 200)
+                self.assert_same_answer(before, body)
+                self.assertEqual(body["meta"]["ref_verify"]["reason"], "model_error")
+                self.assertEqual(body["meta"]["ref_verify"]["error"], f"http_{status}")
+                self.assertEqual(len(self.rv_posts), 1)
+        self.rv_status = 200
+        for error, reason in (
+            (requests.Timeout("slow"), "model_timeout"),
+            (requests.ConnectionError("offline"), "model_error"),
+            (RuntimeError("unexpected"), "model_error"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.rv_error = error
+                body = self.run_rv().get_json()
+                self.assert_same_answer(before, body)
+                self.assertEqual(body["meta"]["ref_verify"]["reason"], reason)
+
+    def test_idea7_reference_fetch_errors_fail_open(self):
+        before = self.run_rv(on=False).get_json()
+        for error, reason in (
+            (500, "reference_fetch_error"),
+            (404, "reference_fetch_error"),
+            (requests.Timeout("slow"), "reference_fetch_error"),
+            (requests.ConnectionError("offline"), "reference_fetch_error"),
+            (RuntimeError("unexpected"), "reference_fetch_error"),
+        ):
+            with self.subTest(error=repr(error)):
+                self.rv_fetch_error = error
+                original = finfindr_server.run_ref_verify
+
+                def activate(*args, **kwargs):
+                    self.rv_active = True
+                    try:
+                        return original(*args, **kwargs)
+                    finally:
+                        self.rv_active = False
+
+                with patch("finfindr_server.run_ref_verify", side_effect=activate):
+                    body = self.run_rv().get_json()
+                self.assert_same_answer(before, body)
+                self.assertEqual(body["meta"]["ref_verify"]["reason"], reason)
+        self.assertEqual(self.rv_posts, [])
+
+    def test_idea7_hard_timeouts_fail_open(self):
+        shown = [{"scientific_name": "Grapsus grapsus", "confidence": "high"}]
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(*args, **kwargs):
+            release.wait(2)
+            return [], []
+
+        with patch("finfindr_server.REF_VERIFY_FETCH_S", 0.5), patch("finfindr_server.fetch_ref_verify_photos", side_effect=slow):
+            certainty, meta = finfindr_server.run_ref_verify(jpeg_bytes(), shown, "confident", "test-key", time.monotonic())
+        release.set()
+        self.assertEqual(certainty, "confident")
+        self.assertEqual(meta["reason"], "reference_fetch_timeout")
+
+        release2 = threading.Event()
+        self.addCleanup(release2.set)
+        original = finfindr_server.http.post
+
+        def slow_post(*args, **kwargs):
+            release2.wait(2)
+            return FakeResponse({})
+
+        with patch("finfindr_server.http.post", side_effect=slow_post):
+            result = finfindr_server._ref_verify_grok(
+                jpeg_bytes(), "REF_VERIFY_CHECK",
+                [{"url": "https://static.inaturalist.org/photos/1/medium.jpg", "license_code": "cc0"}],
+                0.05, "test-key",
+            )
+            release2.set()
+        self.assertEqual(result, {"ok": False, "error": "timeout"})
+
+    def test_idea7_no_time_and_invalid_config_fail_open(self):
+        shown = [{"scientific_name": "Grapsus grapsus"}]
+        certainty, meta = finfindr_server.run_ref_verify(
+            jpeg_bytes(), shown, "confident", "test-key", time.monotonic() - 1000)
+        self.assertEqual((certainty, meta["reason"]), ("confident", "no_time"))
+        os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "9"
+        certainty, meta = finfindr_server.run_ref_verify(jpeg_bytes(), shown, "likely", "test-key", time.monotonic())
+        self.assertEqual((certainty, meta["reason"]), ("likely", "invalid_config"))
+        self.assertEqual(self.rv_posts, [])
+
+    def test_idea7_never_raises_certainty_or_changes_species(self):
+        order = {"unsure": 0, "likely": 1, "confident": 2}
+        shown = [
+            {"scientific_name": "Grapsus grapsus", "confidence": "high"},
+            {"scientific_name": "Pachygrapsus socius", "confidence": "low"},
+        ]
+        import copy
+        original = copy.deepcopy(shown)
+        for certainty in ("unsure", "likely", "confident"):
+            for reply in (
+                idea7_reply("match", certainty="confident", scientific_name="Pachygrapsus socius"),
+                idea7_reply("unclear", certainty="confident"),
+                idea7_reply("clear_mismatch", certainty="confident", scientific_name="Pachygrapsus socius"),
+                "garbage",
+            ):
+                with self.subTest(certainty=certainty, reply=reply):
+                    self.rv_text = reply
+                    after, meta = finfindr_server.run_ref_verify(
+                        jpeg_bytes(), shown, certainty, "test-key", time.monotonic())
+                    self.assertLessEqual(order[after], order[certainty])
+                    self.assertIn(after, (certainty, "unsure"))
+                    self.assertEqual(shown, original)
+
+    def test_idea7_unsure_match_stays_unsure_end_to_end(self):
+        self.captured["model_text"] = FF52_LOW
+        before = self.run_rv(on=False).get_json()
+        self.assertEqual(before["certainty"], "unsure")
+        self.rv_text = idea7_reply("match", certainty="confident")
+        body = self.run_rv().get_json()
+        self.assert_same_answer(before, body)
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "already_unsure")
+        self.assertEqual(self.rv_posts, [])
+
+    def test_idea7_existing_verify_on_confident_path(self):
+        self.captured["model_text"] = FF52_TANG
+        self.captured["verify_text"] = FF52_TANG_VERIFY
+        self.rv_photos = [idea7_photo(4, "cc-by")]
+        self.rv_taxa = {
+            "name": "Zebrasoma xanthurum", "rank": "species",
+            "default_photo": idea7_photo(4, "cc-by"),
+        }
+        before = self.run_rv(on=False, verify="1").get_json()
+        self.assertEqual(before["certainty"], "confident")
+        self.rv_text = idea7_reply("match", compared_references=[1])
+        matched = self.run_rv(verify="1").get_json()
+        self.assert_same_answer(before, matched)
+        self.rv_text = idea7_reply(compared_references=[1])
+        body = self.run_rv(verify="1").get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Zebrasoma xanthurum")
+        self.assertTrue(body["meta"]["verify_used"])
+
+    def test_idea7_eval_override_is_per_request_and_authenticated(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = "idea7-fake-eval-token"
+        good = {"X-FinFindr-Eval-Token": "idea7-fake-eval-token", "X-FinFindr-Eval-Flags": "REF_VERIFY=1"}
+        denied = self.run_rv(on=None, headers={"X-FinFindr-Eval-Flags": "REF_VERIFY=1"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.rv_posts, [])
+        body = self.run_rv(on=None, headers=good).get_json()
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual(body["meta"]["eval_override"]["flags"], {"REF_VERIFY": True})
+        self.assertNotIn("REF_VERIFY", body["meta"]["flags"])
+        self.assertNotIn("FINFINDR_REF_VERIFY", os.environ)
+        plain = self.run_rv(on=None).get_json()
+        self.assertNotIn("ref_verify", plain["meta"])
+        off = dict(good, **{"X-FinFindr-Eval-Flags": "REF_VERIFY=0"})
+        body = self.run_rv(on=True, headers=off).get_json()
+        self.assertNotIn("ref_verify", body["meta"])
+        self.assertEqual(len(self.rv_posts), 1)
+
+    def test_idea7_async_override(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = "idea7-fake-eval-token"
+        response = self.run_rv(on=None, sync="0", headers={
+            "X-FinFindr-Eval-Token": "idea7-fake-eval-token", "X-FinFindr-Eval-Flags": "REF_VERIFY=1"})
+        self.assertEqual(response.status_code, 202)
+        job = response.get_json()["job_id"]
+        deadline = time.time() + 8
+        state = {}
+        while time.time() < deadline:
+            state = self.client.get("/identify/status/" + job).get_json()
+            if state.get("status") in ("done", "timeout"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(state.get("status"), "done")
+        self.assertEqual(state["result"]["meta"]["ref_verify"]["outcome"], "downgraded")
+
+    def test_idea7_excludes_evaluation_observation_and_wrong_species(self):
+        body = self.run_rv(exclude_observation_id="9001").get_json()
+        self.assertEqual(self.rv_posts, [])
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "no_licensed_reference")
+        self.assertEqual([g[1] for g in self.rv_gets if "photo_license" in g[1]][0]["not_id"], "9001")
+
+        def wrong(url, params, timeout):
+            if url == finfindr_server._OBS_URL:
+                return {"results": [{"id": 1, "taxon": {"name": "Other species"}, "photos": [idea7_photo(1)]}]}
+            return {"results": [{"name": "Other species", "rank": "species", "default_photo": idea7_photo(2)}]}
+        with patch("finfindr_server._inat_json", side_effect=wrong):
+            photos, _ = finfindr_server.fetch_ref_verify_photos(
+                "Grapsus grapsus", 1, "", {"license_rejected": 0, "excluded": 0, "invalid_photo": 0})
+        self.assertEqual(photos, [])
+
+    def test_idea7_uses_cached_inat_fetch(self):
+        stats = {"license_rejected": 0, "excluded": 0, "invalid_photo": 0}
+        finfindr_server._INAT_JSON_CACHE.clear()
+        for _ in range(2):
+            photos, errors = finfindr_server.fetch_ref_verify_photos("Grapsus grapsus", 1, "", stats)
+            self.assertEqual(len(photos), 1)
+            self.assertEqual(errors, [])
+        self.assertEqual(len(self.rv_gets), 1)
+        self.assertEqual(self.rv_gets[0][0], finfindr_server._OBS_URL)
+
+    def test_idea7_variant_2_and_3(self):
+        for count in ("3", "4"):
+            self.rv_posts.clear()
+            self.rv_photos = [idea7_photo(101 + i, "cc0") for i in range(5)]
+            os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+            os.environ["FINFINDR_REF_VERIFY_MAX_PHOTOS"] = count
+            self.rv_text = idea7_reply(compared_references=[1, 2, 3, 4][:int(count)])
+            body = self.run_rv().get_json()
+            refs = body["meta"]["ref_verify"]["references"]
+            self.assertEqual(len(refs), int(count))
+            self.assertEqual(refs[0]["scientific_name"], "Grapsus grapsus")
+            self.assertEqual(len(self.rv_posts), 1)
+            self.assertEqual(body["certainty"], "unsure")
+
+        # A mismatch that did not compare every reference of the proposed species is not enough.
+        self.rv_text = idea7_reply(compared_references=[1])
+        body = self.run_rv().get_json()
+        self.assertEqual(body["certainty"], "likely")
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "incomplete_comparison")
+
+        os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "3"
+        os.environ.pop("FINFINDR_REF_VERIFY_MAX_PHOTOS")
+        self.rv_posts.clear()
+        self.rv_gets.clear()
+        body = self.run_rv().get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "not_lookalike_group")
+        self.assertEqual(self.rv_posts, [])
+        self.assertEqual([g for g in self.rv_gets if "photo_license" in g[1]], [])
+
+        self.captured["model_text"] = (
+            "Photo quality: good\nCommon name: Cortez Rainbow Wrasse\nScientific name: Thalassoma lucasanum\n"
+            "Confidence: high\nCandidate 1: Thalassoma lucasanum | Cortez Rainbow Wrasse | high | striped body\n"
+        )
+        self.rv_photos = []
+        self.rv_taxa = {"name": "Thalassoma lucasanum", "rank": "species", "default_photo": idea7_photo(700, "cc0")}
+        self.rv_text = idea7_reply(compared_references=[1])
+        body = self.run_rv().get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["variant"], 3)
+        self.assertEqual(len(self.rv_posts), 1)
+        self.assertEqual(len(body["meta"]["ref_verify"]["references"]), 1)
+
+    def test_idea7_always_uses_grok_with_anthropic_enabled(self):
+        os.environ["FINFINDR_ANTHROPIC"] = "1"
+        shown = [{"scientific_name": "Grapsus grapsus", "confidence": "high"}]
+        with patch("finfindr_server._call_anthropic_once", side_effect=AssertionError("must use grok")):
+            certainty, meta = finfindr_server.run_ref_verify(
+                jpeg_bytes(), shown, "likely", "test-key", time.monotonic())
+        self.assertEqual(certainty, "unsure")
+        self.assertEqual(self.rv_posts[0]["json"]["model"], "grok-4.7")
+
+    def test_idea7_early_gates_and_nature_off_skip(self):
+        for text, reason in ((FF52_UNUSABLE, "photo_unusable"),):
+            self.captured["model_text"] = text
+            body = self.run_rv().get_json()
+            self.assertEqual(body["meta"]["ref_verify"]["reason"], reason)
+        self.captured["model_text"] = FF52_GRAPSUS
+        body = self.run_rv(species_list="none").get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["outcome"], "skipped")
+        self.fail_timeout.add("grok-4.7")
+        body = self.run_rv().get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "model_failed")
+        self.assertEqual(self.rv_posts, [])
+
+
+    def test_idea7_before_snapshot_on_keep_downgrade_skip_and_failure(self):
+        cases = [
+            ("match", {}, "unchanged"),
+            ("unclear", {}, "unchanged"),
+            ("clear_mismatch", {}, "downgraded"),
+            ("timeout", {}, "unchanged"),
+            ("http", {}, "unchanged"),
+            ("missing", {}, "unchanged"),
+            ("fetch_error", {}, "unchanged"),
+            ("variant3", {}, "skipped"),
+        ]
+        for case, _, outcome in cases:
+            with self.subTest(case=case):
+                self.rv_text = idea7_reply(case if case in ("match", "unclear") else "clear_mismatch")
+                self.rv_error = requests.Timeout("slow") if case == "timeout" else None
+                self.rv_status = 503 if case == "http" else 200
+                self.rv_photos = [] if case == "missing" else [idea7_photo(101, "cc0")]
+                self.rv_fetch_error = 500 if case == "fetch_error" else None
+                os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "3" if case == "variant3" else "1"
+                original = finfindr_server.run_ref_verify
+
+                def activate(*args, **kwargs):
+                    self.rv_active = True
+                    try:
+                        return original(*args, **kwargs)
+                    finally:
+                        self.rv_active = False
+
+                with patch("finfindr_server.run_ref_verify", side_effect=activate):
+                    body = self.run_rv().get_json()
+                rv = body["meta"]["ref_verify"]
+                self.assertEqual(rv["outcome"], outcome)
+                self.assertEqual(rv["before_species"], "Grapsus grapsus")
+                self.assertEqual(rv["before_certainty"], "likely")
+                self.assertEqual(body["candidates"][0]["scientific_name"], rv["before_species"])
+
+        self.rv_error = None
+        self.rv_status = 200
+        self.rv_fetch_error = None
+        self.rv_photos = [idea7_photo(101, "cc0")]
+        os.environ.pop("FINFINDR_REF_VERIFY_VARIANT", None)
+        self.captured["model_text"] = FF52_LOW
+        rv = self.run_rv().get_json()["meta"]["ref_verify"]
+        self.assertEqual((rv["before_species"], rv["before_certainty"], rv["reason"]),
+                         ("Thalassoma lucasanum", "unsure", "already_unsure"))
+
+        self.captured["model_text"] = FF52_UNUSABLE
+        rv = self.run_rv().get_json()["meta"]["ref_verify"]
+        self.assertEqual((rv["before_species"], rv["before_certainty"], rv["reason"]),
+                         ("", "unsure", "photo_unusable"))
+
+        self.captured["model_text"] = FF52_GOOD_DOG
+        rv = self.run_rv().get_json()["meta"]["ref_verify"]
+        self.assertEqual((rv["before_species"], rv["before_certainty"], rv["reason"]),
+                         ("", "unsure", "not_marine"))
+
+        self.captured["model_text"] = FF52_GRAPSUS
+        self.fail_timeout.add("grok-4.7")
+        rv = self.run_rv().get_json()["meta"]["ref_verify"]
+        self.assertEqual((rv["before_species"], rv["before_certainty"], rv["reason"]),
+                         ("", "unsure", "model_failed"))
+
+    def test_idea7_preserves_blocked_uncertain_identification(self):
+        self.rv_taxa = {
+            "name": "Zebrasoma xanthurum", "rank": "species",
+            "default_photo": idea7_photo(4, "cc-by"),
+        }
+        self.rv_photos = [idea7_photo(4, "cc-by")]
+        for confidence in ("low", "unsure"):
+            self.captured["model_text"] = (
+                "Photo quality: good\nCommon name: Yellowtail tang\nScientific name: Zebrasoma xanthurum\n"
+                f"Confidence: {confidence}\n"
+                f"Candidate 1: Zebrasoma xanthurum | Yellowtail tang | {confidence} | bright yellow tail\n"
+            )
+            for verify in ("likely", "confident"):
+                self.captured["verify_text"] = (
+                    f"Decision: Zebrasoma xanthurum\nCertainty: {verify}\nTrait: bright yellow tail\n"
+                )
+                before = self.run_rv(on=False, verify="1").get_json()
+                self.assertEqual(before["certainty"], "unsure")
+                for decision in ("match", "clear_mismatch"):
+                    with self.subTest(confidence=confidence, verify=verify, decision=decision):
+                        self.rv_text = idea7_reply(decision)
+                        body = self.run_rv(verify="1").get_json()
+                        self.assert_same_answer(before, body)
+                        rv = body["meta"]["ref_verify"]
+                        self.assertEqual(rv["before_species"], "Zebrasoma xanthurum")
+                        self.assertEqual(rv["before_certainty"], "unsure")
+                        self.assertEqual(rv["reason"], "already_unsure")
+        self.assertEqual(self.rv_posts, [])
+
+    def _assert_discovery_downgrade(self, fields):
+        before = self.run_rv(on=False, **fields).get_json()
+        self.rv_text = idea7_reply("match")
+        kept = self.run_rv(**fields).get_json()
+        for key in ("discovery", "notable_note", "not_in_region"):
+            self.assertEqual(kept.get(key), before.get(key), key)
+        self.assert_same_answer(before, kept)
+
+        self.rv_text = idea7_reply("clear_mismatch")
+        self.rv_status = 503
+        failed = self.run_rv(**fields).get_json()
+        for key in ("discovery", "notable_note", "not_in_region"):
+            self.assertEqual(failed.get(key), before.get(key), key)
+        self.assert_same_answer(before, failed)
+        self.rv_status = 200
+
+        after = self.run_rv(**fields).get_json()
+        rv = after["meta"]["ref_verify"]
+        self.assertEqual(rv["outcome"], "downgraded")
+        self.assertEqual(rv["before_certainty"], before["certainty"])
+        self.assertEqual(rv["before_species"], before["candidates"][0]["scientific_name"])
+        self.assertEqual(after["certainty"], "unsure")
+        self.assertEqual(
+            [c["scientific_name"] for c in after["candidates"]],
+            [c["scientific_name"] for c in before["candidates"]],
+        )
+        self.assertIsNone(after["discovery"])
+        self.assertFalse(after.get("notable_note"))
+        self.assertNotIn("not_in_region", after)
+        self.assertTrue(all(not c.get("off_list") for c in after["candidates"]))
+        self.assertFalse(after["meta"]["inland_off_list"])
+        self.assertNotIn("not_in_region", after["meta"]["evidence"])
+        return before, after
+
+    def test_idea7_downgrade_clears_confident_discovery(self):
+        self.captured["model_text"] = FF52_TANG
+        self.captured["verify_text"] = FF52_TANG_VERIFY
+        self.rv_photos = [idea7_photo(4, "cc-by")]
+        self.rv_taxa = {
+            "name": "Zebrasoma xanthurum", "rank": "species",
+            "default_photo": idea7_photo(4, "cc-by"),
+        }
+        fields = dict(verify="1", discovery="1", lat="24.2", lng="-110.3")
+        with patch("finfindr_server.count_research_records", return_value=0), \
+             patch("finfindr_server.external_range_evidence", return_value={"state": "absent", "source": "OBIS"}), \
+             patch("finfindr_server.nearest_research_records", return_value=[]):
+            before, after = self._assert_discovery_downgrade(fields)
+        self.assertEqual(before["certainty"], "confident")
+        self.assertEqual(before["discovery"]["type"], "possible_range_extension")
+
+    def test_idea7_downgrade_clears_not_in_region(self):
+        os.environ["FINFINDR_NOT_IN_REGION"] = "1"
+        self.captured["model_text"] = Ff34Tests.GOLDFISH_TEXT
+        self.captured["verify_text"] = "Decision: Carassius auratus\nCertainty: confident\nTrait: orange body\n"
+        self.rv_taxa = {
+            "name": "Carassius auratus", "rank": "species",
+            "default_photo": idea7_photo(4, "cc-by"),
+        }
+        original = self.rv_inat
+
+        def handler(url, params):
+            if url == finfindr_server._OBS_URL and "photo_license" in params:
+                return FakeResponse({"results": [{
+                    "id": 9001, "quality_grade": "research",
+                    "taxon": {"name": "Carassius auratus"},
+                    "photos": [idea7_photo(4, "cc-by")],
+                }]})
+            return original(url, params)
+
+        self.inat_handler = handler
+        habitat = {"marine": False, "freshwater": True, "brackish": False, "terrestrial": False}
+        with patch("finfindr_server._worms_habitat", return_value=habitat), \
+             patch("finfindr_server.taxon_is_freshwater_or_inland", return_value=True), \
+             patch("finfindr_server.taxon_in_scope", return_value=True), \
+             patch("finfindr_server.confirm_species_name", return_value=True), \
+             patch("finfindr_server.count_research_records", return_value=0):
+            before, after = self._assert_discovery_downgrade(
+                dict(verify="1", discovery="1", lat="24.2", lng="-110.3"))
+        self.assertEqual(before["certainty"], "confident")
+        self.assertIn("not_in_region", before)
+        self.assertTrue(before["meta"]["not_in_region_decision"]["fired"])
+        self.assertFalse(after["meta"]["not_in_region_decision"]["fired"])
+        self.assertEqual(after["meta"]["not_in_region_decision"]["reason"], "unsure")
+        self.assertFalse(after["meta"]["features"]["not_in_region"]["fired"])
+        self.assertFalse(after["meta"]["features"]["inland_off_list"]["fired"])
+
+    def test_idea7_downgrade_clears_notable_range_note(self):
+        with patch("finfindr_server.count_research_records", return_value=0), \
+             patch("finfindr_server.species_on_list", return_value=True):
+            before, after = self._assert_discovery_downgrade(
+                dict(verify="0", discovery="1", lat="24.2", lng="-110.3"))
+        self.assertTrue(before.get("notable_note"))
+        self.assertNotIn("notable_if_confirmed", after["meta"]["evidence"])
+
+def idea7_flag_off_scenarios(tc):
+    """Exact serialized xAI request bodies and normalized responses; generated on base tree 60eb0bdc."""
+    import hashlib
+    raw_posts = []
+    original_post = finfindr_server.http.post
+
+    def capture(url, *args, **kwargs):
+        if "json" in kwargs:
+            prepared = requests.Request("POST", url, json=kwargs["json"]).prepare()
+            body = prepared.body or b""
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            with tc._calls_lock:
+                raw_posts.append([url, hashlib.sha256(body).hexdigest()])
+        return original_post(url, *args, **kwargs)
+
+    out = {}
+    base = {"region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0",
+            "discovery": "0", "model": "grok-4.7"}
+    scenarios = [
+        ("verify_off", FF52_GRAPSUS, base, False),
+        ("verify_on", FF52_TANG, dict(base, verify="1"), True),
+        ("unsure", FF52_LOW, base, False),
+        ("unusable", FF52_UNUSABLE, base, False),
+        ("paired", FF52_GRAPSUS, {k: v for k, v in base.items() if k != "model"}, False),
+    ]
+    with patch("finfindr_server.http.post", side_effect=capture):
+        for name, text, fields, verified in scenarios:
+            raw_posts.clear()
+            tc.captured["model_text"] = text
+            tc.inat_handler = tc._taxon_photos if verified else None
+            if verified:
+                tc.captured["verify_text"] = FF52_TANG_VERIFY
+            finfindr_server._PHOTO_CACHE.clear()
+            finfindr_server._INAT_JSON_CACHE.clear()
+            finfindr_server.clear_persisted_caches()
+            finfindr_server._SPECIES_CACHE.clear()
+            finfindr_server._inat_cache.clear()
+            body = tc.post_photo(**fields).get_json()
+            out[name] = {"body": ff52_normalize(body), "requests": sorted(raw_posts)}
+    tc.inat_handler = None
+    tc.captured.pop("verify_text", None)
+    return out

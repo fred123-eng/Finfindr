@@ -7768,6 +7768,592 @@ def _coerce_field(value):
     return str(value)
 
 
+# --- Idea 7 (attempted change, default OFF): reference-image verify --------------------
+# Independent final check. It never changes the proposed species and can only lower
+# confident/likely to unsure. Off means no lookup, no model call and no new metadata.
+REF_VERIFY_FLAG = "FINFINDR_REF_VERIFY"
+REF_VERIFY_MARKER = "REF_VERIFY_CHECK"
+REF_VERIFY_MODEL = "grok-4.7"
+REF_VERIFY_ALLOWED_LICENSES = frozenset({"cc0", "cc-by"})
+REF_VERIFY_RESERVE_S = 5.0
+REF_VERIFY_FETCH_S = 20.0
+REF_VERIFY_MIN_S = 5.0
+REF_VERIFY_TRAIT_TYPES = frozenset({"morphology", "pattern", "color"})
+
+
+def ref_verify_enabled():
+    forced = _eval_forced(REF_VERIFY_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(REF_VERIFY_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def ref_verify_config():
+    """Variant 1 is the default. Variants 2 and 3 are opt-in server configuration."""
+    variant = (os.environ.get("FINFINDR_REF_VERIFY_VARIANT") or "1").strip()
+    if variant == "1":
+        return {"variant": 1, "max_photos": 1, "lookalikes_only": False}
+    if variant in ("2", "3"):
+        default = "4" if variant == "2" else "1"
+        count = (os.environ.get("FINFINDR_REF_VERIFY_MAX_PHOTOS") or default).strip()
+        allowed = ("3", "4") if variant == "2" else ("1", "3", "4")
+        if count in allowed:
+            return {"variant": int(variant), "max_photos": int(count), "lookalikes_only": variant == "3"}
+    return None
+
+
+def ref_verify_license(photo):
+    """Only the photo object's own license_code counts. No parent or attribution fallback."""
+    if not isinstance(photo, dict):
+        return None
+    value = photo.get("license_code")
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    normalized = value.lower()
+    return normalized if normalized in REF_VERIFY_ALLOWED_LICENSES else None
+
+
+def _ref_verify_url(photo):
+    raw = photo.get("url") or photo.get("medium_url") or ""
+    if not isinstance(raw, str):
+        return ""
+    url = _medium_photo_url(raw)
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+            return ""
+    except ValueError:
+        return ""
+    return url
+
+
+def _ref_verify_select(entries, scientific, exclude_observation_id, stats):
+    """entries: (raw photo object, observation id). Filter every photo before limiting."""
+    selected = []
+    seen = set()
+    for photo, observation_id in entries:
+        if exclude_observation_id and str(observation_id or "") == str(exclude_observation_id):
+            stats["excluded"] += 1
+            continue
+        license_code = ref_verify_license(photo)
+        if license_code is None:
+            stats["license_rejected"] += 1
+            continue
+        url = _ref_verify_url(photo)
+        if not url:
+            stats["invalid_photo"] += 1
+            continue
+        photo_id = photo.get("id")
+        keys = {url}
+        if photo_id is not None:
+            keys.add("id:" + str(photo_id))
+        if keys & seen:
+            continue
+        seen.update(keys)
+        attribution = photo.get("attribution")
+        selected.append({
+            "scientific_name": scientific,
+            "photo_id": photo_id,
+            "observation_id": observation_id,
+            "url": url,
+            "license_code": license_code,
+            "attribution": attribution if isinstance(attribution, str) else "",
+            "source_url": f"https://www.inaturalist.org/photos/{photo_id}" if photo_id else "https://www.inaturalist.org",
+        })
+    return selected
+
+
+def _ref_verify_taxon_matches(name, scientific):
+    if not isinstance(name, str):
+        return False
+    name, scientific = name.strip().lower(), scientific.strip().lower()
+    return bool(scientific) and (name == scientific or name.startswith(scientific + " "))
+
+
+def _ref_verify_dedupe(photos):
+    out, urls, ids = [], set(), set()
+    for photo in photos:
+        pid = photo.get("photo_id")
+        if photo["url"] in urls or (pid is not None and str(pid) in ids):
+            continue
+        urls.add(photo["url"])
+        if pid is not None:
+            ids.add(str(pid))
+        out.append(photo)
+    return out
+
+
+def fetch_ref_verify_photos(scientific, limit, exclude_observation_id, stats):
+    """Licensed references through the app's cached, paced iNaturalist JSON fetch.
+
+    Separate from fetch_reference_photos: that function keeps unfiltered photos and
+    truncates to two, and its normalized records do not retain the raw license_code.
+    """
+    errors = []
+    params = {
+        "taxon_name": scientific,
+        "quality_grade": "research",
+        "photos": "true",
+        "photo_license": "cc0,cc-by",
+        "per_page": 20,
+        "order_by": "votes",
+        "locale": "en",
+    }
+    if exclude_observation_id:
+        params["not_id"] = exclude_observation_id
+    payload = _inat_json(_OBS_URL, params, INAT_TIMEOUT)
+    first, extra = [], []
+    if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        for obs in payload["results"]:
+            if not isinstance(obs, dict):
+                continue
+            taxon = obs.get("taxon")
+            if not isinstance(taxon, dict) or not _ref_verify_taxon_matches(taxon.get("name"), scientific):
+                continue
+            if obs.get("quality_grade") not in (None, "research"):
+                continue
+            photos = obs.get("photos")
+            if not isinstance(photos, list):
+                continue
+            chosen = _ref_verify_select(
+                [(photo, obs.get("id")) for photo in photos], scientific, exclude_observation_id, stats
+            )
+            first.extend(chosen[:1])
+            extra.extend(chosen[1:])
+    else:
+        errors.append("observations_failed")
+    photos = _ref_verify_dedupe(first + extra)
+    if len(photos) >= limit:
+        return photos[:limit], errors
+
+    # Same query as fetch_reference_photos, so an existing cached taxa response is reused.
+    if call_time_left() is None or call_time_left() >= 1.0:
+        taxa = _inat_json(
+            _TAXA_URL,
+            {"q": scientific, "rank": "species", "per_page": 5, "locale": "en"},
+            INAT_TIMEOUT,
+        )
+        if isinstance(taxa, dict) and isinstance(taxa.get("results"), list):
+            for taxon in taxa["results"]:
+                if (
+                    isinstance(taxon, dict)
+                    and taxon.get("rank") in _SPECIES_RANKS
+                    and isinstance(taxon.get("name"), str)
+                    and taxon["name"].lower() == scientific.lower()
+                ):
+                    entries = []
+                    wrappers = taxon.get("taxon_photos") or []
+                    for wrapper in wrappers if isinstance(wrappers, list) else []:
+                        if isinstance(wrapper, dict):
+                            photo = wrapper.get("photo")
+                            obs_id = wrapper.get("observation_id")
+                            if not obs_id and isinstance(photo, dict):
+                                obs_id = photo.get("observation_id")
+                            entries.append((photo, obs_id))
+                    default = taxon.get("default_photo")
+                    if isinstance(default, dict):
+                        entries.append((default, default.get("observation_id")))
+                    photos = _ref_verify_dedupe(
+                        photos + _ref_verify_select(entries, scientific, exclude_observation_id, stats)
+                    )
+                    break
+        else:
+            errors.append("taxa_failed")
+    return photos[:limit], errors
+
+
+def ref_verify_in_lookalike_group(scientific):
+    """Known look-alike groups from the app's existing text, independent of hint flags."""
+    name = (scientific or "").strip().lower()
+    if not name:
+        return False
+    lines = CORTEZ_LOOKALIKE_LINES + CORTEZ_TRAIT_HINT_EXTRA_LINES + CORTEZ_TRAIT_HINT_WIDE_LINES
+    for line in lines:
+        for match in re.findall(r"\b[A-Z][a-z]+ [a-z]+(?:-[a-z]+)?\b", line):
+            if match.lower() == name:
+                return True
+    return False
+
+
+def ref_verify_prompt(scientific, references):
+    lines = [
+        REF_VERIFY_MARKER,
+        "Image 1 is the user's photo of an animal.",
+        f"The app proposed {scientific}. Check only whether the visible evidence clearly rules out that species.",
+    ]
+    for index, ref in enumerate(references, start=1):
+        role = "proposed species" if ref["scientific_name"].lower() == scientific.lower() else "alternative candidate, context only"
+        lines.append(f"Image {index + 1} = reference {index}: {ref['scientific_name']} ({role}).")
+    lines.extend([
+        "Compare diagnostic traits that are clearly visible in both the user's photo and the references.",
+        "A single reference photo does not show every form of a species. Ignore differences caused by lighting,",
+        "water color, angle, distance, blur, background, age, sex, or normal variation within the species.",
+        "If a trait is hidden, or you are unsure, answer unclear. Do not treat uncertainty as a mismatch.",
+        "Answer clear_mismatch only when a decisive diagnostic difference rules out the proposed species",
+        "against every reference of that proposed species. Do not propose a different species.",
+        "If any image cannot be viewed, answer unclear.",
+        "Reply with one JSON object only:",
+        '{"decision": "match" | "clear_mismatch" | "unclear",',
+        ' "basis": "diagnostic_trait" | "image_conditions" | "uncertain",',
+        ' "decisive": true | false, "visible_in_both": true | false,',
+        ' "trait_type": "morphology" | "pattern" | "color" | "none",',
+        ' "diagnostic_trait": "name of the trait",',
+        ' "user_observation": "what is visible in the user photo",',
+        ' "reference_observation": "what is visible in the proposed species references",',
+        ' "compared_references": [reference numbers of the proposed species that you could compare]}',
+    ])
+    return "\n".join(lines)
+
+
+def ref_verify_decide(text, scientific, references):
+    """Return (downgrade, reason, parsed). Only a fully specified decisive mismatch downgrades."""
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate key")
+            out[key] = value
+        return out
+
+    try:
+        raw = (text or "").strip()
+        fenced = re.fullmatch(r"\x60\x60\x60(?:json)?\s*(.*?)\s*\x60\x60\x60", raw, flags=re.S)
+        if fenced:
+            raw = fenced.group(1)
+        parsed = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, TypeError, AttributeError):
+        return False, "malformed_reply", None
+    if not isinstance(parsed, dict):
+        return False, "malformed_reply", None
+    decision = parsed.get("decision")
+    if decision == "match":
+        return False, "match", parsed
+    if decision == "unclear":
+        return False, "unclear", parsed
+    if decision != "clear_mismatch":
+        return False, "malformed_reply", parsed
+    if (
+        parsed.get("basis") != "diagnostic_trait"
+        or parsed.get("decisive") is not True
+        or parsed.get("visible_in_both") is not True
+        or not isinstance(parsed.get("trait_type"), str)
+        or parsed.get("trait_type") not in REF_VERIFY_TRAIT_TYPES
+    ):
+        return False, "not_decisive_diagnostic_mismatch", parsed
+    fields = []
+    for key in ("diagnostic_trait", "user_observation", "reference_observation"):
+        value = parsed.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False, "missing_trait_evidence", parsed
+        fields.append(value.strip())
+    trait, user_obs, ref_obs = fields
+    if user_obs.lower() == ref_obs.lower():
+        return False, "missing_trait_evidence", parsed
+    if re.search(
+        r"\b(lighting|light conditions|angle|blur|blurry|blurred|shadow|shadows|water colou?r|"
+        r"uncertain|uncertainty|unclear|unknown|possibly|maybe|perhaps|not visible|cannot see|can't see)\b",
+        " ".join(fields), flags=re.I,
+    ):
+        return False, "non_diagnostic_or_uncertain_evidence", parsed
+    required = {
+        index for index, ref in enumerate(references, start=1)
+        if ref["scientific_name"].lower() == scientific.lower()
+    }
+    compared = parsed.get("compared_references")
+    if (
+        not required
+        or not isinstance(compared, list)
+        or any(type(index) is not int for index in compared)
+        or not required.issubset(set(compared))
+        or any(index < 1 or index > len(references) for index in compared)
+    ):
+        return False, "incomplete_comparison", parsed
+    return True, "clear_diagnostic_mismatch", parsed
+
+
+def _ref_verify_bounded(fn, timeout):
+    """Run fn with a hard wall-clock limit and a thread-local deadline."""
+    holder = {}
+    deadline = time.monotonic() + timeout
+
+    def run():
+        set_call_deadline(deadline)
+        try:
+            holder["value"] = fn()
+        except Exception as exc:
+            holder["error"] = exc
+        finally:
+            clear_call_deadline()
+
+    worker = _start_thread(run, "finfindr-refverify")
+    worker.join(max(0.0, timeout))
+    if worker.is_alive():
+        return None, "timeout"
+    if "error" in holder:
+        error = holder["error"]
+        if isinstance(error, (TimeoutError, requests.Timeout)):
+            return None, "timeout"
+        return None, "exception:" + type(error).__name__
+    return holder.get("value"), ""
+
+
+def _ref_verify_grok(jpeg_bytes, prompt, references, timeout, api_key):
+    """Exactly one grok-4.7 request, no retries, independent of the FF-47 provider."""
+    started = time.perf_counter()
+    timing = _new_call_timing(jpeg_bytes, REF_VERIFY_MODEL, "ref_verify")
+
+    def run():
+        # Recheck immediately before any reference leaves the server.
+        if not references or any(ref_verify_license(ref) is None for ref in references):
+            return {"ok": False, "error": "license_rejected"}
+        payload = _vision_payload(
+            jpeg_bytes, prompt, REF_VERIFY_MODEL,
+            [ref["url"] for ref in references], extra_detail="high",
+        )
+        _bump_stat("external_calls")
+        resp = http.post(
+            "https://api.x.ai/v1/responses",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=timeout,
+            hooks={"response": [_headers_timing_hook(timing, api_key)]},
+        )
+        _apply_headers_timing(timing, resp, api_key)
+        if not resp.ok:
+            return {"ok": False, "error": f"http_{resp.status_code}"}
+        try:
+            data = resp.json()
+        except ValueError:
+            return {"ok": False, "error": "invalid_json"}
+        _apply_body_timing(timing, resp, data, api_key)
+        return {"ok": True, "data": data}
+
+    value, error = _ref_verify_bounded(run, timeout)
+    if error:
+        value = {"ok": False, "error": error}
+    if not isinstance(value, dict):
+        value = {"ok": False, "error": "failed"}
+    # Copy so a late worker cannot change the returned record.
+    record = dict(timing)
+    record["http_tries"] = 1
+    record["ms"] = int(round((time.perf_counter() - started) * 1000))
+    if not value.get("ok"):
+        record["error"] = value.get("error") or "failed"
+    _append_call_timing(_public_call_timing(record))
+    return value
+
+
+def ref_verify_skip_meta(reason):
+    # Early gates return no named answer and certainty "unsure".
+    return {
+        "enabled": True, "outcome": "skipped", "reason": reason, "model_calls": 0,
+        "before_species": "", "before_certainty": "unsure",
+    }
+
+
+def ref_verify_before_species(shown, no_match=False):
+    if no_match or not shown or not isinstance(shown[0], dict):
+        return ""
+    return str(shown[0].get("scientific_name") or "")
+
+
+def run_ref_verify(jpeg_bytes, shown, certainty, api_key, request_started, exclude_observation_id="", no_match=False):
+    """Return (certainty after, metadata). Never mutates shown and never raises certainty."""
+    started = time.perf_counter()
+    meta = {
+        "enabled": True,
+        "outcome": "skipped",
+        "reason": "",
+        "model": REF_VERIFY_MODEL,
+        "model_calls": 0,
+        "before_species": ref_verify_before_species(shown, no_match),
+        "before_certainty": certainty,
+        "certainty_before": certainty,
+        "certainty_after": certainty,
+        "references": [],
+    }
+
+    def done(reason, outcome="unchanged", after=None):
+        meta["reason"] = reason
+        meta["outcome"] = outcome
+        if outcome == "downgraded" and certainty in ("confident", "likely") and after == "unsure":
+            meta["certainty_after"] = "unsure"
+        else:
+            meta["certainty_after"] = certainty
+            if outcome == "downgraded":
+                meta["outcome"] = "unchanged"
+        meta["ms"] = int(round((time.perf_counter() - started) * 1000))
+        return meta["certainty_after"], meta
+
+    try:
+        config = ref_verify_config()
+        if config is None:
+            return done("invalid_config", "skipped")
+        meta["variant"] = config["variant"]
+        if no_match or not shown:
+            return done("no_answer", "skipped")
+        scientific = (shown[0].get("scientific_name") or "").strip()
+        if not scientific:
+            return done("no_answer", "skipped")
+        if certainty not in ("confident", "likely"):
+            return done("already_unsure", "skipped")
+        if not nature_data_enabled():
+            return done("nature_data_off", "skipped")
+        if config["lookalikes_only"] and not ref_verify_in_lookalike_group(scientific):
+            return done("not_lookalike_group", "skipped")
+        left = _time_left(request_started) - REF_VERIFY_RESERVE_S
+        if left < REF_VERIFY_MIN_S:
+            return done("no_time", "skipped")
+
+        limit = config["max_photos"]
+        names = [scientific]
+        if limit > 1:
+            for candidate in shown[1:]:
+                name = (candidate.get("scientific_name") or "").strip()
+                if name and name.lower() not in {n.lower() for n in names}:
+                    names.append(name)
+                if len(names) >= min(3, limit):
+                    break
+
+        def collect():
+            stats = {"license_rejected": 0, "excluded": 0, "invalid_photo": 0}
+            groups, errors = [], []
+            for index, name in enumerate(names):
+                if index and call_time_left() is not None and call_time_left() < 1.0:
+                    errors.append("fetch_time_exhausted")
+                    break
+                try:
+                    wanted = limit if index == 0 else 1
+                    photos, errs = fetch_ref_verify_photos(name, wanted, exclude_observation_id, stats)
+                except Exception as exc:
+                    photos, errs = [], ["timeout" if isinstance(exc, (TimeoutError, requests.Timeout)) else "fetch_exception"]
+                errors.extend(errs)
+                groups.append(photos)
+                if index == 0 and not photos:
+                    break
+            selected = []
+            if groups and groups[0]:
+                selected.append(groups[0][0])
+                for group in groups[1:]:
+                    if group and len(selected) < limit:
+                        selected.append(group[0])
+                for group in groups:
+                    for photo in group[1:]:
+                        if len(selected) < limit:
+                            selected.append(photo)
+            selected = _ref_verify_dedupe(selected)[:limit]
+            return {"references": selected, "stats": stats, "errors": errors}
+
+        fetch_budget = min(REF_VERIFY_FETCH_S, left - REF_VERIFY_MIN_S)
+        if fetch_budget < 0.4:
+            return done("no_time", "skipped")
+        collected, error = _ref_verify_bounded(collect, fetch_budget)
+        if error:
+            return done("reference_fetch_timeout" if error == "timeout" else "reference_fetch_error")
+        meta["filter"] = collected["stats"]
+        if collected["errors"]:
+            meta["fetch_errors"] = collected["errors"]
+        references = collected["references"]
+        if not references:
+            if "timeout" in collected["errors"]:
+                return done("reference_fetch_timeout")
+            if collected["errors"]:
+                return done("reference_fetch_error")
+            return done("no_licensed_reference")
+        if any(ref_verify_license(ref) is None for ref in references):
+            return done("license_rejected")
+        meta["references"] = [dict(ref) for ref in references]
+
+        timeout = min(180.0, model_call_timeout(), _time_left(request_started) - REF_VERIFY_RESERVE_S)
+        if timeout < REF_VERIFY_MIN_S:
+            return done("no_time", "skipped")
+        prompt = ref_verify_prompt(scientific, references)
+        meta["model_calls"] = 1
+        reply = _ref_verify_grok(jpeg_bytes, prompt, references, timeout, api_key)
+        if not reply.get("ok"):
+            error = str(reply.get("error") or "failed")
+            meta["error"] = error[:60]
+            return done("model_timeout" if error == "timeout" else "model_error")
+        data = reply.get("data")
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            meta["usage"] = {
+                key: usage[key] for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+            }
+        downgrade, reason, parsed = ref_verify_decide(_extract_text(data), scientific, references)
+        if isinstance(parsed, dict):
+            meta["comparison"] = {
+                key: parsed[key][:300] for key in ("decision", "basis", "trait_type", "diagnostic_trait", "user_observation", "reference_observation")
+                if isinstance(parsed.get(key), str)
+            }
+        if downgrade:
+            return done(reason, "downgraded", "unsure")
+        return done(reason)
+    except Exception as exc:
+        meta["error"] = type(exc).__name__
+        return done("error")
+
+
+def apply_ref_verify_downgrade(shown, text):
+    """Lower displayed confidence of the leading candidate; keep every name and the order."""
+    updated = [dict(item) for item in shown]
+    if updated:
+        updated[0]["confidence"] = "low"
+    if text:
+        lines = text.split("\n")
+        for index, line in enumerate(lines):
+            if line.strip().lower().startswith("confidence:"):
+                lines[index] = "Confidence: low"
+        text = "\n".join(lines)
+    return updated, text
+
+
+def clear_ref_verify_discovery(meta, shown):
+    """Suppress discovery and regional claims after REF_VERIFY downgrades an answer."""
+    for item in shown:
+        if "off_list" in item:
+            item["off_list"] = False
+    if isinstance(meta.get("evidence"), list):
+        meta["evidence"] = [
+            item for item in meta["evidence"]
+            if item not in (
+                "not_in_region", "notable_if_confirmed", "off_list_range_unverified",
+                "off_list_kept", "range_evidence_unavailable",
+            )
+        ]
+    decision = meta.get("not_in_region_decision")
+    if isinstance(decision, dict) and decision.get("fired"):
+        meta["not_in_region_decision"] = dict(decision, fired=False, reason="unsure")
+    if "inland_off_list" in meta:
+        meta["inland_off_list"] = False
+    features = meta.get("features")
+    if isinstance(features, dict):
+        features = dict(features)
+        nir = features.get("not_in_region")
+        if isinstance(nir, dict):
+            nir = dict(nir)
+            nir["fired"] = False
+            nir["changed"] = False
+            nir["reason"] = "unsure" if nir.get("enabled") else nir.get("reason", "")
+            if isinstance(nir.get("after"), dict):
+                nir["after"] = dict(nir["after"], certainty="unsure", note=False)
+            features["not_in_region"] = nir
+        inland = features.get("inland_off_list")
+        if isinstance(inland, dict):
+            inland = dict(inland)
+            inland["fired"] = False
+            inland["changed"] = False
+            inland["range_extension"] = False
+            inland["focus_off_list"] = False
+            if isinstance(inland.get("after"), dict):
+                inland["after"] = dict(inland["after"], certainty="unsure")
+            features["inland_off_list"] = inland
+        meta["features"] = features
+
+
 # --- FF-34: eval instrumentation (logging only) and the eval-only flag override ----
 # Part A adds meta.features.*, meta.flags, meta.inland_off_list, meta.answer_final and
 # meta.system_fingerprint. It reads values the pipeline already computed. It makes no
@@ -7777,7 +8363,7 @@ def _coerce_field(value):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC")
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -7923,6 +8509,9 @@ def flags_snapshot():
             # FF-47: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["ANTHROPIC"] = True
             snapshot["CLAUDE_MODEL"] = _safe_value(anthropic_model_for_call())
+        if ref_verify_enabled():
+            # Idea 7: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["REF_VERIFY"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -8735,6 +9324,8 @@ def _identify_with_nature(
             log_first_guess_decision(fg_decision)
         _log_identification(region["id"], meta)
         body["meta"] = meta
+        if ref_verify_enabled() and isinstance(body.get("meta"), dict):
+            body["meta"]["ref_verify"] = ref_verify_skip_meta("model_failed")
         return jsonify(body), status
 
     narrative_data = {}
@@ -8783,6 +9374,8 @@ def _identify_with_nature(
             fg_decision["reason"] = "photo_unusable"
             meta["first_guess"] = fg_decision
             log_first_guess_decision(fg_decision)
+        if ref_verify_enabled():
+            meta["ref_verify"] = ref_verify_skip_meta("photo_unusable")
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
             region_label=region_label,
@@ -8848,6 +9441,8 @@ def _identify_with_nature(
             fg_decision["reason"] = "not_marine"
             meta["first_guess"] = fg_decision
             log_first_guess_decision(fg_decision)
+        if ref_verify_enabled():
+            meta["ref_verify"] = ref_verify_skip_meta("not_marine")
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
             region_label=region_label,
@@ -9487,6 +10082,26 @@ def _identify_with_nature(
             ))
         except Exception:
             app.logger.warning("ff34 feature meta failed", exc_info=True)
+    if ref_verify_enabled():
+        # Idea 7: last decision step, independent of the existing verify=0/1 setting.
+        rv_before_species = ref_verify_before_species(shown, bool(no_match))
+        rv_before_certainty = certainty
+        rv_certainty, rv_meta = run_ref_verify(
+            jpeg_bytes, shown, certainty, xai_key, request_started,
+            exclude_observation_id=exclude_observation, no_match=bool(no_match),
+        )
+        if rv_meta.get("outcome") == "downgraded" and certainty in ("confident", "likely") and rv_certainty == "unsure":
+            certainty = "unsure"
+            shown, text = apply_ref_verify_downgrade(shown, text)
+            if isinstance(meta.get("answer_final"), dict):
+                meta["answer_final"] = dict(meta["answer_final"], certainty="unsure")
+            discovery = None
+            notable_note = ""
+            not_in_region = None
+            clear_ref_verify_discovery(meta, shown)
+        rv_meta["before_species"] = rv_before_species
+        rv_meta["before_certainty"] = rv_before_certainty
+        meta["ref_verify"] = rv_meta
     source_candidate = (shown[0] if shown else None) or (candidates[0] if candidates else None)
     _apply_model_bundle(meta, result, final_source_for(source_candidate))
     meta = stamp_meta(meta, request_started)
