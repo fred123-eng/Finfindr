@@ -8363,7 +8363,555 @@ def clear_ref_verify_discovery(meta, shown):
 # refused unless FINFINDR_EVAL_OVERRIDE is exactly "1" and the request header token
 # matches FINFINDR_EVAL_TOKEN. Neither env var is ever read into meta or a log line.
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY")
+# --- Idea 7 Variant 2 (attempted change, default OFF): labeled candidate comparison -----
+# Selected by REF_VERIFY_V2=1 in the authenticated eval header, or FINFINDR_REF_VERIFY_V2=1.
+# One grok-4.7 call compares the user's photo with up to 4 licensed references of the
+# leading species and up to two other candidates. Downgrade-only; never renames.
+REF_VERIFY_V2_FLAG = "FINFINDR_REF_VERIFY_V2"
+REF_VERIFY_V2_MARKER = "REF_VERIFY_V2_CHECK"
+REF_VERIFY_V2_MAX_PHOTOS = 4
+REF_VERIFY_V2_MAX_SPECIES = 3
+REF_VERIFY_V2_LABELS = ("A", "B", "C")
+REF_VERIFY_V2_CLEAR_MIN_SIDE = 400
+
+
+def _ref_verify_flag_on(name):
+    forced = _eval_forced(name)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(name, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def ref_verify_v2_enabled():
+    """New Variant 2 (labeled candidates). Default OFF."""
+    return _ref_verify_flag_on(REF_VERIFY_V2_FLAG)
+
+
+def ref_verify_any_enabled():
+    """True when either the V1 check or the new Variant 2 check is on for this request."""
+    return ref_verify_enabled() or ref_verify_v2_enabled()
+
+
+def _ref_verify_v2_dimensions(photo):
+    dims = photo.get("original_dimensions") if isinstance(photo, dict) else None
+    if not isinstance(dims, dict):
+        return None
+    width, height = dims.get("width"), dims.get("height")
+    if isinstance(width, bool) or isinstance(height, bool):
+        return None
+    if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return int(width), int(height)
+
+
+def _ref_verify_v2_entries(scientific, exclude_observation_id, stats):
+    """V2 lookup: same endpoints, params and license filter as V1, keeping photo dimensions."""
+    errors, entries = [], []
+    params = {
+        "taxon_name": scientific,
+        "quality_grade": "research",
+        "photos": "true",
+        "photo_license": "cc0,cc-by",
+        "per_page": 20,
+        "order_by": "votes",
+        "locale": "en",
+    }
+    if exclude_observation_id:
+        params["not_id"] = exclude_observation_id
+    payload = _inat_json(_OBS_URL, params, INAT_TIMEOUT)
+    first, extra = [], []
+    if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        for obs in payload["results"]:
+            if not isinstance(obs, dict):
+                continue
+            taxon = obs.get("taxon")
+            if not isinstance(taxon, dict) or not _ref_verify_taxon_matches(taxon.get("name"), scientific):
+                continue
+            if obs.get("quality_grade") not in (None, "research"):
+                continue
+            photos = obs.get("photos")
+            if not isinstance(photos, list):
+                continue
+            chosen = _ref_verify_select(
+                [(photo, obs.get("id")) for photo in photos], scientific, exclude_observation_id, stats
+            )
+            raw_by_id = {photo.get("id"): photo for photo in photos if isinstance(photo, dict)}
+            for record in chosen:
+                record["_dims"] = _ref_verify_v2_dimensions(raw_by_id.get(record.get("photo_id")))
+            first.extend(chosen[:1])
+            extra.extend(chosen[1:])
+    else:
+        errors.append("observations_failed")
+    entries = _ref_verify_dedupe(first + extra)
+    if len(entries) >= 4:
+        return entries, errors
+    if call_time_left() is None or call_time_left() >= 1.0:
+        taxa = _inat_json(
+            _TAXA_URL,
+            {"q": scientific, "rank": "species", "per_page": 5, "locale": "en"},
+            INAT_TIMEOUT,
+        )
+        if isinstance(taxa, dict) and isinstance(taxa.get("results"), list):
+            for taxon in taxa["results"]:
+                if (
+                    isinstance(taxon, dict)
+                    and taxon.get("rank") in _SPECIES_RANKS
+                    and isinstance(taxon.get("name"), str)
+                    and taxon["name"].lower() == scientific.lower()
+                ):
+                    raw = []
+                    wrappers = taxon.get("taxon_photos") or []
+                    for wrapper in wrappers if isinstance(wrappers, list) else []:
+                        if isinstance(wrapper, dict):
+                            photo = wrapper.get("photo")
+                            obs_id = wrapper.get("observation_id")
+                            if not obs_id and isinstance(photo, dict):
+                                obs_id = photo.get("observation_id")
+                            raw.append((photo, obs_id))
+                    default = taxon.get("default_photo")
+                    if isinstance(default, dict):
+                        raw.append((default, default.get("observation_id")))
+                    chosen = _ref_verify_select(raw, scientific, exclude_observation_id, stats)
+                    raw_by_id = {photo.get("id"): photo for photo, _ in raw if isinstance(photo, dict)}
+                    for record in chosen:
+                        record["_dims"] = _ref_verify_v2_dimensions(raw_by_id.get(record.get("photo_id")))
+                    entries = _ref_verify_dedupe(entries + chosen)
+                    break
+        else:
+            errors.append("taxa_failed")
+    return entries, errors
+
+
+def ref_verify_v2_rank(photos):
+    """Stable preference for references whose original short side is at least 400 px.
+    Photos without dimension metadata are not penalized ahead of known-small photos."""
+    def key(item):
+        index, photo = item
+        dims = photo.get("_dims")
+        if dims and min(dims) >= REF_VERIFY_V2_CLEAR_MIN_SIDE:
+            group = 0
+        elif not dims:
+            group = 1
+        else:
+            group = 2
+        return (group, index)
+    return [photo for _, photo in sorted(enumerate(photos), key=key)]
+
+
+def ref_verify_v2_candidates(shown, scientific):
+    names = [scientific]
+    for candidate in shown[1:]:
+        name = (candidate.get("scientific_name") or "").strip() if isinstance(candidate, dict) else ""
+        if name and name.lower() not in {n.lower() for n in names}:
+            names.append(name)
+        if len(names) >= REF_VERIFY_V2_MAX_SPECIES:
+            break
+    return [
+        {"label": REF_VERIFY_V2_LABELS[i], "scientific_name": name, "role": "leader" if i == 0 else "alternative"}
+        for i, name in enumerate(names)
+    ]
+
+
+def ref_verify_v2_prompt(candidates, references):
+    lines = [
+        REF_VERIFY_V2_MARKER,
+        "Image 1 is the user's photo of an animal. The app's leading identification is candidate A.",
+        "Candidates:",
+    ]
+    for cand in candidates:
+        role = "leading identification" if cand["role"] == "leader" else "other candidate"
+        refs = [str(i) for i, ref in enumerate(references, start=1) if ref["label"] == cand["label"]]
+        where = ("reference image(s) " + ", ".join(refs)) if refs else "no reference image available"
+        lines.append(f"- Candidate {cand['label']} ({role}): {cand['scientific_name']} — {where}.")
+    lines.append("Reference images, in order after the user's photo:")
+    for index, ref in enumerate(references, start=1):
+        lines.append(f"- Image {index + 1} = reference {index}: candidate {ref['label']}, {ref['scientific_name']}.")
+    lines.extend([
+        "Question: which labeled candidate best fits the animal in the user's photo?",
+        "Use traits that survive lighting, water color, camera angle, blur, and dead-versus-live differences:",
+        "body and fin shape, counts of spines, rays, arms, plates or bars, and stable pattern layout.",
+        "Do not rely on color alone, and do not treat a dead, faded, or out-of-water animal as a different species",
+        "unless a structural trait clearly differs.",
+        "Answer best = A when candidate A fits at least as well as the others, or when the references do not separate them.",
+        "Answer best = B or C only when that other candidate clearly fits better on a visible structural or pattern trait.",
+        "Answer best = none when no listed candidate fits the animal.",
+        "Set leader_contradicted = true only when a visible diagnostic trait of the animal clearly contradicts candidate A.",
+        "Do not answer best = A together with leader_contradicted = true.",
+        "Set trait_visible_in_both = true only when the trait is clearly visible on the user's animal and on the reference photos being compared.",
+        "Otherwise set trait_visible_in_both = false.",
+        "If the animal or the references are too unclear to compare, answer best = unclear. Uncertainty is not a mismatch.",
+        "Do not name any species that is not listed. Keep the evidence under 25 words.",
+        "Reply with one JSON object only:",
+        '{"best": "A" | "B" | "C" | "none" | "unclear", "leader_contradicted": true | false,',
+        ' "decisive": true | false, "basis": "diagnostic_trait" | "image_conditions" | "uncertain",',
+        ' "trait_type": "morphology" | "pattern" | "color" | "none", "trait": "trait used",',
+        ' "trait_visible_in_both": true | false, "evidence": "short visible evidence"}',
+    ])
+    return "\n".join(lines)
+
+
+def ref_verify_v2_decide(text, candidates, references):
+    """Return (downgrade, reason, parsed). Only a decisive, trait-based case downgrades."""
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate key")
+            out[key] = value
+        return out
+
+    try:
+        raw = (text or "").strip()
+        fenced = re.fullmatch(r"\x60\x60\x60(?:json)?\s*(.*?)\s*\x60\x60\x60", raw, flags=re.S)
+        if fenced:
+            raw = fenced.group(1)
+        parsed = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, TypeError, AttributeError):
+        return False, "malformed_reply", None
+    if not isinstance(parsed, dict):
+        return False, "malformed_reply", None
+    best = parsed.get("best")
+    if not isinstance(best, str):
+        return False, "malformed_reply", parsed
+    best = best.strip().upper()
+    if best == "UNCLEAR":
+        return False, "unclear", parsed
+    if best not in ("A", "B", "C", "NONE"):
+        return False, "malformed_reply", parsed
+    contradicted = parsed.get("leader_contradicted") is True
+    labels_with_refs = {ref["label"] for ref in references}
+    other_better = best in ("B", "C")
+    if best == "A" and contradicted:
+        return False, "inconsistent_reply", parsed
+    if other_better and best not in labels_with_refs:
+        return False, "best_candidate_without_reference", parsed
+    if not other_better and not contradicted:
+        return False, "leader_fits" if best == "A" else "no_clear_alternative", parsed
+    if (
+        parsed.get("decisive") is not True
+        or parsed.get("basis") != "diagnostic_trait"
+        or not isinstance(parsed.get("trait_type"), str)
+        or parsed.get("trait_type") not in ("morphology", "pattern")
+    ):
+        return False, "not_decisive_trait_evidence", parsed
+    if parsed.get("trait_visible_in_both") is not True:
+        return False, "trait_not_visible_in_both", parsed
+    trait, evidence = parsed.get("trait"), parsed.get("evidence")
+    if not isinstance(trait, str) or not trait.strip() or not isinstance(evidence, str) or not evidence.strip():
+        return False, "missing_trait_evidence", parsed
+    if "A" not in labels_with_refs:
+        return False, "no_leader_reference", parsed
+    if other_better:
+        return True, "other_candidate_fits_better", parsed
+    if best == "NONE" and contradicted:
+        return True, "leader_contradicted", parsed
+    return False, "no_clear_alternative", parsed
+
+
+
+_V2_STAGE = contextvars.ContextVar("finfindr_v2_stage", default=None)
+
+
+
+def ref_verify_v2_selected_for(eval_override):
+    """Whether this request selects Variant 2, from the eval override or the environment."""
+    flags = (eval_override or {}).get("flags") or {}
+    if "FINFINDR_REF_VERIFY_V2" in flags:
+        return bool(flags["FINFINDR_REF_VERIFY_V2"])
+    flag = (os.environ.get(REF_VERIFY_V2_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def ref_verify_v2_stage_begin():
+    """Start V2 stage telemetry only when Variant 2 is selected for this request."""
+    if not ref_verify_v2_enabled():
+        return
+    state = _V2_STAGE.get()
+    if not isinstance(state, dict):
+        state = {}
+        _V2_STAGE.set(state)
+    state["enabled"] = True
+    state["stage"] = "base_identify"
+    state.setdefault("before_species", "")
+    state.setdefault("before_certainty", "")
+    job_id = _JOB_ID.get()
+    if job_id:
+        try:
+            job_update(job_id, v2_stage_enabled=True, stage="base_identify")
+        except OSError:
+            app.logger.warning("v2 stage persist failed", exc_info=True)
+
+
+def ref_verify_v2_set_stage(stage, before_species=None, before_certainty=None):
+    if not ref_verify_v2_enabled():
+        return
+    state = _V2_STAGE.get()
+    if not isinstance(state, dict):
+        state = {}
+        _V2_STAGE.set(state)
+    state["enabled"] = True
+    state["stage"] = stage
+    if before_species is not None:
+        state["before_species"] = before_species
+    if before_certainty is not None:
+        state["before_certainty"] = before_certainty
+    job_id = _JOB_ID.get()
+    if job_id:
+        changes = {"v2_stage_enabled": True, "stage": stage}
+        if before_species is not None:
+            changes["stage_before_species"] = before_species
+        if before_certainty is not None:
+            changes["stage_before_certainty"] = before_certainty
+        try:
+            job_update(job_id, **changes)
+        except OSError:
+            app.logger.warning("v2 stage persist failed", exc_info=True)
+
+
+def ref_verify_v2_stage_snapshot():
+    state = _V2_STAGE.get()
+    if not isinstance(state, dict) or not state.get("enabled"):
+        return None
+    return {
+        "stage": state.get("stage") or "base_identify",
+        "before_species": state.get("before_species") or "",
+        "before_certainty": state.get("before_certainty") or "",
+    }
+
+
+def ref_verify_v2_attach_stage(data, stage_info=None):
+    """Add stage telemetry only when V2 telemetry is active for this request or job."""
+    if not isinstance(data, dict):
+        return data
+    info = stage_info if stage_info is not None else ref_verify_v2_stage_snapshot()
+    if not info:
+        return data
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    meta["job_stage"] = info["stage"]
+    meta["job_stage_before"] = {
+        "before_species": info.get("before_species") or "",
+        "before_certainty": info.get("before_certainty") or "",
+    }
+    data["meta"] = meta
+    data["stage"] = info["stage"]
+    return data
+
+
+def run_ref_verify_v2(jpeg_bytes, shown, certainty, api_key, request_started, exclude_observation_id="", no_match=False):
+    """New Variant 2. Returns (certainty after, metadata). Never mutates shown."""
+    started = time.perf_counter()
+    meta = {
+        "enabled": True,
+        "variant": "v2_candidates",
+        "outcome": "skipped",
+        "reason": "",
+        "model": REF_VERIFY_MODEL,
+        "model_calls": 0,
+        "before_species": ref_verify_before_species(shown, no_match),
+        "before_certainty": certainty,
+        "certainty_before": certainty,
+        "certainty_after": certainty,
+        "references": [],
+        "references_fetched": [],
+        "references_sent": [],
+        "candidates": [],
+        "candidates_considered": [],
+        "candidates_searched": [],
+        "missing_reference_labels": [],
+        "best_candidate": None,
+        "evidence": "",
+        "downgrade_reason": None,
+        "fetch_ms": 0,
+        "model_ms": 0,
+    }
+
+    def done(reason, outcome="unchanged", after=None):
+        meta["reason"] = reason
+        meta["outcome"] = outcome
+        if outcome == "downgraded" and certainty in ("confident", "likely") and after == "unsure":
+            meta["certainty_after"] = "unsure"
+        else:
+            meta["certainty_after"] = certainty
+            if outcome == "downgraded":
+                meta["outcome"] = "unchanged"
+        meta["ms"] = int(round((time.perf_counter() - started) * 1000))
+        return meta["certainty_after"], meta
+
+    try:
+        if no_match or not shown:
+            return done("no_answer", "skipped")
+        scientific = (shown[0].get("scientific_name") or "").strip()
+        if not scientific:
+            return done("no_answer", "skipped")
+        if certainty not in ("confident", "likely"):
+            return done("already_unsure", "skipped")
+        if not nature_data_enabled():
+            return done("nature_data_off", "skipped")
+        left = _time_left(request_started) - REF_VERIFY_RESERVE_S
+        if left < REF_VERIFY_MIN_S:
+            return done("no_time", "skipped")
+        candidates = ref_verify_v2_candidates(shown, scientific)
+        meta["candidates"] = [dict(c) for c in candidates]
+        meta["candidates_considered"] = [dict(c) for c in candidates]
+        ref_verify_v2_set_stage("reference_fetch", meta["before_species"], certainty)
+
+        def collect():
+            stats = {"license_rejected": 0, "excluded": 0, "invalid_photo": 0}
+            results = [None] * len(candidates)
+
+            def one(index):
+                local = {"license_rejected": 0, "excluded": 0, "invalid_photo": 0}
+                try:
+                    photos, errs = _ref_verify_v2_entries(
+                        candidates[index]["scientific_name"], exclude_observation_id, local
+                    )
+                    photos = ref_verify_v2_rank(photos)
+                except Exception as exc:
+                    photos, errs = [], ["timeout" if isinstance(exc, (TimeoutError, requests.Timeout)) else "fetch_exception"]
+                results[index] = (photos, errs, local)
+
+            pool = ThreadPoolExecutor(max_workers=len(candidates))
+            try:
+                futures = [_submit(pool, one, i) for i in range(len(candidates))]
+                for future in futures:
+                    future.result()
+            finally:
+                pool.shutdown(wait=False)
+            groups, errors, missing = [], [], []
+            for index, item in enumerate(results):
+                photos, errs, local = item if item else ([], ["fetch_exception"], {})
+                for key in stats:
+                    stats[key] += int(local.get(key) or 0)
+                errors.extend(errs)
+                groups.append(photos)
+                if not photos:
+                    missing.append(candidates[index]["label"])
+            return {"groups": groups, "stats": stats, "errors": errors, "missing": missing}
+
+        fetch_budget = min(REF_VERIFY_FETCH_S, left - REF_VERIFY_MIN_S)
+        if fetch_budget < 0.4:
+            return done("no_time", "skipped")
+        fetch_started = time.perf_counter()
+        collected, error = _ref_verify_bounded(collect, fetch_budget)
+        meta["fetch_ms"] = int(round((time.perf_counter() - fetch_started) * 1000))
+        if error:
+            return done("reference_fetch_timeout" if error == "timeout" else "reference_fetch_error")
+        meta["filter"] = collected["stats"]
+        meta["candidates_searched"] = [c["scientific_name"] for c in candidates]
+        if collected["errors"]:
+            meta["fetch_errors"] = collected["errors"]
+        groups = collected["groups"]
+        leader_photos = groups[0] if groups else []
+        if not leader_photos:
+            # Without a licensed reference of the leader there is nothing to contradict it against.
+            if "timeout" in collected["errors"]:
+                return done("reference_fetch_timeout")
+            if collected["errors"] and not any(groups[1:]):
+                return done("reference_fetch_error")
+            return done("no_licensed_reference")
+        references = []
+        for photo in leader_photos[:1]:
+            references.append(dict(photo, label="A"))
+        for index, group in enumerate(groups[1:], start=1):
+            if group and len(references) < REF_VERIFY_V2_MAX_PHOTOS:
+                references.append(dict(group[0], label=candidates[index]["label"]))
+        for photo in leader_photos[1:]:
+            if len(references) < REF_VERIFY_V2_MAX_PHOTOS:
+                references.append(dict(photo, label="A"))
+        references = references[:REF_VERIFY_V2_MAX_PHOTOS]
+        if any(ref_verify_license(ref) is None for ref in references):
+            return done("license_rejected")
+        meta["references"] = [{k: v for k, v in ref.items() if k != "_dims"} for ref in references]
+        for ref, stored in zip(references, meta["references"]):
+            if ref.get("_dims"):
+                stored["original_dimensions"] = {"width": ref["_dims"][0], "height": ref["_dims"][1]}
+        meta["missing_reference_labels"] = [
+            c["label"] for c in candidates if c["label"] not in {r["label"] for r in references}
+        ]
+        sent_keys = {(ref.get("photo_id"), ref.get("url")) for ref in references}
+        fetched = []
+        for index, group in enumerate(groups):
+            label = candidates[index]["label"]
+            for photo in group:
+                item = {k: v for k, v in photo.items() if k != "_dims"}
+                item["label"] = label
+                if item.get("observation_id") in ("", None):
+                    item["observation_id"] = None
+                if (photo.get("photo_id"), photo.get("url")) in sent_keys:
+                    item["sent"] = True
+                    item["exclusion_reason"] = None
+                else:
+                    item["sent"] = False
+                    item["exclusion_reason"] = "not_selected_extra_photo"
+                fetched.append(item)
+        meta["references_fetched"] = fetched
+        sent = []
+        for ref in references:
+            item = {k: v for k, v in ref.items() if k != "_dims"}
+            if item.get("observation_id") in ("", None):
+                item["observation_id"] = None
+            sent.append(item)
+        meta["references_sent"] = sent
+
+        timeout = min(180.0, model_call_timeout(), _time_left(request_started) - REF_VERIFY_RESERVE_S)
+        if timeout < REF_VERIFY_MIN_S:
+            return done("no_time", "skipped")
+        prompt = ref_verify_v2_prompt(candidates, references)
+        meta["model_calls"] = 1
+        ref_verify_v2_set_stage("reference_model", meta["before_species"], certainty)
+        model_started = time.perf_counter()
+        reply = _ref_verify_grok(
+            jpeg_bytes, prompt, references, timeout, api_key
+        )
+        meta["model_ms"] = int(round((time.perf_counter() - model_started) * 1000))
+        if not reply.get("ok"):
+            error = str(reply.get("error") or "failed")
+            meta["error"] = error[:60]
+            return done("model_timeout" if error == "timeout" else "model_error")
+        data = reply.get("data")
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            meta["usage"] = {
+                key: usage[key] for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+            }
+        downgrade, reason, parsed = ref_verify_v2_decide(_extract_text(data), candidates, references)
+        if downgrade:
+            meta["downgrade_reason"] = reason
+        if isinstance(parsed, dict):
+            best = parsed.get("best")
+            best = best.strip().upper() if isinstance(best, str) else ""
+            chosen = next((c for c in candidates if c["label"] == best), None)
+            if best in ("UNCLEAR", "NONE"):
+                meta["best_candidate"] = {"label": best.lower(), "scientific_name": ""}
+            elif chosen:
+                meta["best_candidate"] = {"label": best, "scientific_name": chosen["scientific_name"]}
+            else:
+                meta["best_candidate"] = {"label": "none", "scientific_name": ""}
+            if isinstance(parsed.get("evidence"), str):
+                meta["evidence"] = parsed["evidence"][:300]
+            meta["comparison"] = {
+                key: parsed[key][:300] for key in ("best", "basis", "trait_type", "trait", "evidence")
+                if isinstance(parsed.get(key), str)
+            }
+            for key in ("leader_contradicted", "decisive"):
+                if isinstance(parsed.get(key), bool):
+                    meta["comparison"][key] = parsed[key]
+            visible = parsed.get("trait_visible_in_both")
+            meta["comparison"]["trait_visible_in_both"] = visible if isinstance(visible, bool) else None
+        if downgrade:
+            return done(reason, "downgraded", "unsure")
+        return done(reason)
+    except Exception as exc:
+        meta["error"] = type(exc).__name__
+        return done("error")
+
+
+
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY", "REF_VERIFY_V2")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -8512,6 +9060,9 @@ def flags_snapshot():
         if ref_verify_enabled():
             # Idea 7: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["REF_VERIFY"] = True
+        if ref_verify_v2_enabled():
+            # Idea 7 V2: listed only when on, so a flag-off body is byte-identical to the base.
+            snapshot["REF_VERIFY_V2"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -8843,22 +9394,51 @@ def _wall_timeout_response(started):
     })
 
 
-def _identify_chunks(worker, started, final, wall=None):
+def _ref_verify_v2_stamp_response(response, stage_holder, finalized=False):
+    if not isinstance(stage_holder, dict) or not stage_holder.get("enabled"):
+        return response
+    status = None
+    resp = response
+    if isinstance(response, tuple):
+        resp = response[0]
+        status = response[1] if len(response) > 1 else 200
+    try:
+        data = resp.get_json(silent=True)
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return response
+    info = {
+        "stage": "finalized" if finalized and data.get("reason") != "timeout" else (stage_holder.get("stage") or "base_identify"),
+        "before_species": stage_holder.get("before_species") or "",
+        "before_certainty": stage_holder.get("before_certainty") or "",
+    }
+    ref_verify_v2_attach_stage(data, info)
+    stamped = jsonify(data)
+    if status is None:
+        return stamped
+    return stamped, status
+
+
+def _identify_chunks(worker, started, final, wall=None, stage_holder=None):
     """Whitespace heartbeats, then one JSON body. Stops at the response wall."""
     if wall is None:
         wall = response_wall_seconds()
     while worker.is_alive():
         if time.monotonic() - started >= wall:
             payload = _ensure_meta(_wall_timeout_response(started), started)
+            payload = _ref_verify_v2_stamp_response(payload, stage_holder, finalized=False)
             yield payload.get_data()
             return
         yield b" \n"
         worker.join(min(5.0, max(0.05, wall - (time.monotonic() - started))))
     if time.monotonic() - started >= wall:
         payload = _ensure_meta(_wall_timeout_response(started), started)
+        payload = _ref_verify_v2_stamp_response(payload, stage_holder, finalized=False)
         yield payload.get_data()
         return
     response = _ensure_meta(final(), started)
+    response = _ref_verify_v2_stamp_response(response, stage_holder, finalized=True)
     payload = response[0] if isinstance(response, tuple) else response
     yield payload.get_data()
 
@@ -9017,6 +9597,8 @@ def _execute_job(job_id, image_bytes, fields, eval_override=None):
     _JOB_ID.set(job_id)
     if eval_override:
         _EVAL_OVERRIDES.set(eval_override)
+    stage_holder = {}
+    _V2_STAGE.set(stage_holder)
     started = time.monotonic()
     job_update(job_id, status="running", progress="Identifying")
     with app.app_context():
@@ -9030,6 +9612,23 @@ def _execute_job(job_id, image_bytes, fields, eval_override=None):
         data = _force_unsure(data)
     elif time.monotonic() - started > job_wall_seconds():
         data = _force_unsure(data)
+    if ref_verify_v2_selected_for(eval_override) or stage_holder.get("enabled"):
+        if data.get("reason") != "timeout":
+            stage_holder["enabled"] = True
+            stage_holder["stage"] = "finalized"
+            try:
+                job_update(job_id, v2_stage_enabled=True, stage="finalized")
+            except OSError:
+                pass
+        stored = job_read(job_id) or {}
+        info = {
+            "stage": stored.get("stage") or stage_holder.get("stage") or "base_identify",
+            "before_species": stored.get("stage_before_species") or stage_holder.get("before_species") or "",
+            "before_certainty": stored.get("stage_before_certainty") or stage_holder.get("before_certainty") or "",
+        }
+        if data.get("reason") != "timeout":
+            info["stage"] = "finalized"
+        ref_verify_v2_attach_stage(data, info)
     job_update(job_id, status="done" if data.get("reason") != "timeout" else "timeout", progress="Done", result=data)
 
 
@@ -9064,6 +9663,9 @@ def identify():
             "created_at": time.time(),
             "result": None,
         }
+        if ref_verify_v2_selected_for(eval_override):
+            record["v2_stage_enabled"] = True
+            record["stage"] = "queued"
         job_wall = _job_wall_for(eval_override)
         if job_wall != job_wall_seconds():
             # FF-50: the status poll has no eval context, so a LONG_WAIT job keeps its own wall.
@@ -9082,11 +9684,14 @@ def identify():
 
     started = time.monotonic()
     holder = {}
+    stage_holder = {}
+    _V2_STAGE.set(stage_holder)
 
     @copy_current_request_context
     def run():
         if eval_override:
             _EVAL_OVERRIDES.set(eval_override)
+        _V2_STAGE.set(stage_holder)
         try:
             holder["out"] = _identify_http()
         except Exception as exc:
@@ -9099,10 +9704,13 @@ def identify():
     if not worker.is_alive():
         if holder.get("error"):
             raise holder["error"]
-        return _ensure_meta(holder.get("out") or _unsure_crash_body(), started)
+        response = _ensure_meta(holder.get("out") or _unsure_crash_body(), started)
+        return _ref_verify_v2_stamp_response(response, stage_holder, finalized=True)
 
     def generate():
-        yield from _identify_chunks(worker, started, lambda: holder.get("out") or _unsure_crash_body(), sync_wall)
+        yield from _identify_chunks(
+            worker, started, lambda: holder.get("out") or _unsure_crash_body(), sync_wall, stage_holder
+        )
 
     return Response(
         generate(),
@@ -9131,6 +9739,19 @@ def identify_status(job_id):
         "status": status,
         "progress": job.get("progress") or "",
     }
+    if job.get("v2_stage_enabled"):
+        stage = job.get("stage") or "queued"
+        if status == "done" and stage != "finalized":
+            stage = "finalized"
+        body["stage"] = stage
+        info = {
+            "stage": stage,
+            "before_species": job.get("stage_before_species") or "",
+            "before_certainty": job.get("stage_before_certainty") or "",
+        }
+        if isinstance(result, dict):
+            result = dict(result)
+            ref_verify_v2_attach_stage(result, info)
     if result is not None:
         body["result"] = result
     return jsonify(body)
@@ -9204,6 +9825,7 @@ def _identify_with_nature(
 
     request_started = g.identify_started
     set_call_deadline(request_started + job_wall_seconds())
+    ref_verify_v2_stage_begin()
     fg_handle = None
     fg_decision = None
     if first_guess_enabled(debug, fields.get("first_guess")) and not nature_off:
@@ -9324,7 +9946,7 @@ def _identify_with_nature(
             log_first_guess_decision(fg_decision)
         _log_identification(region["id"], meta)
         body["meta"] = meta
-        if ref_verify_enabled() and isinstance(body.get("meta"), dict):
+        if ref_verify_any_enabled() and isinstance(body.get("meta"), dict):
             body["meta"]["ref_verify"] = ref_verify_skip_meta("model_failed")
         return jsonify(body), status
 
@@ -9374,7 +9996,7 @@ def _identify_with_nature(
             fg_decision["reason"] = "photo_unusable"
             meta["first_guess"] = fg_decision
             log_first_guess_decision(fg_decision)
-        if ref_verify_enabled():
+        if ref_verify_any_enabled():
             meta["ref_verify"] = ref_verify_skip_meta("photo_unusable")
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
@@ -9441,7 +10063,7 @@ def _identify_with_nature(
             fg_decision["reason"] = "not_marine"
             meta["first_guess"] = fg_decision
             log_first_guess_decision(fg_decision)
-        if ref_verify_enabled():
+        if ref_verify_any_enabled():
             meta["ref_verify"] = ref_verify_skip_meta("not_marine")
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
@@ -9574,6 +10196,7 @@ def _identify_with_nature(
     for candidate in candidates:
         candidate.pop("_reference_urls", None)
     if _should_run_offlist_followup(candidates, verification, verify_skipped, request_started):
+        ref_verify_v2_set_stage("base_followup")
         follow_timeout = min(16.0, max(5.0, _time_left(request_started) - 4.0))
         follow = _call_vision_model(
             jpeg_bytes,
@@ -10082,11 +10705,13 @@ def _identify_with_nature(
             ))
         except Exception:
             app.logger.warning("ff34 feature meta failed", exc_info=True)
-    if ref_verify_enabled():
+    ref_verify_v2_set_stage("base_processing")
+    if ref_verify_any_enabled():
         # Idea 7: last decision step, independent of the existing verify=0/1 setting.
         rv_before_species = ref_verify_before_species(shown, bool(no_match))
         rv_before_certainty = certainty
-        rv_certainty, rv_meta = run_ref_verify(
+        rv_runner = run_ref_verify_v2 if ref_verify_v2_enabled() else run_ref_verify
+        rv_certainty, rv_meta = rv_runner(
             jpeg_bytes, shown, certainty, xai_key, request_started,
             exclude_observation_id=exclude_observation, no_match=bool(no_match),
         )

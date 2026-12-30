@@ -6258,7 +6258,7 @@ class Ff34Tests(unittest.TestCase):
     def test_b_the_allowlist_is_exactly_the_feature_flags(self):
         self.assertEqual(
             set(finfindr_server.EVAL_OVERRIDE_FLAGS),
-            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY"},
+            {"UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY", "REF_VERIFY_V2"},
         )
         flags, error = finfindr_server.parse_eval_flags("finfindr_unsure_promote=1, NOT_IN_REGION=0")
         self.assertEqual(error, "")
@@ -9889,3 +9889,530 @@ def idea7_flag_off_scenarios(tc):
     tc.inat_handler = None
     tc.captured.pop("verify_text", None)
     return out
+
+
+def idea7_v2_reply(best="A", **changes):
+    data = {
+        "best": best,
+        "leader_contradicted": False,
+        "decisive": True,
+        "basis": "diagnostic_trait",
+        "trait_type": "morphology",
+        "trait": "carapace outline",
+        "trait_visible_in_both": True,
+        "evidence": "carapace outline matches candidate A",
+    }
+    data.update(changes)
+    return json.dumps(data)
+
+
+class RefVerifyV2Tests(RefVerifyTests):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("FINFINDR_REF_VERIFY_V2", None)
+        self.rv_text = idea7_v2_reply()
+        self.rv_photos = [idea7_photo(101, "cc0"), idea7_photo(102, "cc-by")]
+
+    def fake_post(self, url, json=None, **kwargs):
+        content = []
+        if isinstance(json, dict) and json.get("input"):
+            content = json["input"][0].get("content") or []
+        prompt = next((part.get("text", "") for part in content if part.get("type") == "input_text"), "")
+        if prompt.startswith(finfindr_server.REF_VERIFY_V2_MARKER):
+            with self._calls_lock:
+                self.rv_posts.append({"url": url, "json": json, "timeout": kwargs.get("timeout")})
+            if self.rv_error is not None:
+                raise self.rv_error
+            return FakeResponse({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": self.rv_text}]}],
+                "usage": {"input_tokens": 3000, "output_tokens": 200},
+            }, status=self.rv_status)
+        return super().fake_post(url, json=json, **kwargs)
+
+    def run_v2(self, on=True, headers=None, **fields):
+        if on is None:
+            os.environ.pop("FINFINDR_REF_VERIFY_V2", None)
+        else:
+            os.environ["FINFINDR_REF_VERIFY_V2"] = "1" if on else "0"
+        return self.run_rv(on=False, headers=headers, **fields)
+
+    def prompt_of(self):
+        content = self.rv_posts[-1]["json"]["input"][0]["content"]
+        return next(part["text"] for part in content if part.get("type") == "input_text")
+
+    def test_v2_default_off_and_selection(self):
+        self.assertFalse(finfindr_server.ref_verify_v2_enabled())
+        self.assertIn("REF_VERIFY_V2", finfindr_server.EVAL_OVERRIDE_FLAGS)
+        self.assertNotIn("REF_VERIFY_V2", finfindr_server.flags_snapshot())
+        for value in ("", "0", "false", "off", "no", "invalid"):
+            os.environ["FINFINDR_REF_VERIFY_V2"] = value
+            self.assertFalse(finfindr_server.ref_verify_v2_enabled(), value)
+        os.environ["FINFINDR_REF_VERIFY_V2"] = "1"
+        self.assertTrue(finfindr_server.ref_verify_v2_enabled())
+        self.assertIs(finfindr_server.flags_snapshot()["REF_VERIFY_V2"], True)
+
+    def test_v2_off_matches_bd2c61f_golden(self):
+        golden = json.loads(IDEA7_GOLDEN.read_text(encoding="utf-8"))
+        for v2 in (None, "0"):
+            if v2 is None:
+                os.environ.pop("FINFINDR_REF_VERIFY_V2", None)
+            else:
+                os.environ["FINFINDR_REF_VERIFY_V2"] = v2
+            for v1 in (None, "0"):
+                if v1 is None:
+                    os.environ.pop("FINFINDR_REF_VERIFY", None)
+                else:
+                    os.environ["FINFINDR_REF_VERIFY"] = v1
+                os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+                self.inat_handler = None
+                current = idea7_flag_off_scenarios(self)
+                self.assertEqual(json.dumps(current, sort_keys=True), json.dumps(golden, sort_keys=True))
+                self.inat_handler = self.rv_inat
+
+    def test_v2_header_selects_labeled_candidate_check(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = "idea7-fake-eval-token"
+        denied = self.run_v2(on=None, headers={"X-FinFindr-Eval-Flags": "REF_VERIFY_V2=1"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(self.rv_posts, [])
+        good = {"X-FinFindr-Eval-Token": "idea7-fake-eval-token", "X-FinFindr-Eval-Flags": "REF_VERIFY_V2=1"}
+        body = self.run_v2(on=None, headers=good).get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["variant"], "v2_candidates")
+        self.assertEqual(body["meta"]["eval_override"]["flags"], {"REF_VERIFY_V2": True})
+        self.assertNotIn("REF_VERIFY_V2", body["meta"]["flags"])
+        plain = self.run_v2(on=None).get_json()
+        self.assertNotIn("ref_verify", plain["meta"])
+        off = dict(good, **{"X-FinFindr-Eval-Flags": "REF_VERIFY_V2=0"})
+        body = self.run_v2(on=True, headers=off).get_json()
+        self.assertNotIn("ref_verify", body["meta"])
+
+    def test_v2_sends_labeled_candidates_and_at_most_four_refs(self):
+        body = self.run_v2().get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual(rv["variant"], "v2_candidates")
+        self.assertEqual(len(self.rv_posts), 1)
+        self.assertEqual(rv["model_calls"], 1)
+        labels = [c["label"] for c in rv["candidates"]]
+        names = [c["scientific_name"] for c in rv["candidates"]]
+        self.assertEqual(labels, ["A", "B", "C"])
+        self.assertEqual(names, ["Grapsus grapsus", "Pachygrapsus socius", "Eriphia squamata"])
+        self.assertLessEqual(len(rv["references"]), 4)
+        self.assertGreaterEqual(len(rv["references"]), 3)
+        self.assertEqual(rv["references"][0]["label"], "A")
+        self.assertEqual({ref["label"] for ref in rv["references"]}, {"A", "B", "C"})
+        prompt = self.prompt_of()
+        self.assertIn("Candidate A (leading identification): Grapsus grapsus", prompt)
+        self.assertIn("candidate B, Pachygrapsus socius", prompt)
+        self.assertIn("candidate C, Eriphia squamata", prompt)
+        self.assertIn("which labeled candidate best fits", prompt)
+        images = [p for p in self.rv_posts[0]["json"]["input"][0]["content"] if p.get("type") == "input_image"]
+        self.assertEqual(len(images), 1 + len(rv["references"]))
+        queried = {g[1]["taxon_name"] for g in self.rv_gets if "photo_license" in g[1]}
+        self.assertEqual(queried, set(names))
+        for g in self.rv_gets:
+            if "photo_license" in g[1]:
+                self.assertEqual(g[1]["photo_license"], "cc0,cc-by")
+
+    def test_v2_unclear_never_downgrades(self):
+        before = self.run_v2(on=False).get_json()
+        for reply in (
+            idea7_v2_reply("unclear", basis="image_conditions", decisive=False, trait_type="none"),
+            idea7_v2_reply("unclear", basis="uncertain"),
+            idea7_v2_reply("unclear", leader_contradicted=True, trait_visible_in_both=True),
+            idea7_v2_reply("B", decisive=False),
+            idea7_v2_reply("B", basis="image_conditions"),
+            idea7_v2_reply("B", trait_type="color", trait="color", evidence="redder legs"),
+            idea7_v2_reply("B", basis="uncertain", evidence="dead and faded, out of water"),
+            idea7_v2_reply("B", trait_visible_in_both=False, evidence="dead and faded, out of water"),
+            idea7_v2_reply("A", leader_contradicted=False),
+            "not json",
+        ):
+            with self.subTest(reply=reply):
+                self.rv_text = reply
+                body = self.run_v2().get_json()
+                self.assert_same_answer(before, body)
+                self.assertNotEqual(body["meta"]["ref_verify"]["outcome"], "downgraded")
+
+    def test_v2_other_candidate_or_contradiction_downgrades_only_certainty(self):
+        before = self.run_v2(on=False).get_json()
+        self.assertIn(before["certainty"], ("confident", "likely"))
+        for reply, reason in (
+            (idea7_v2_reply("B", evidence="fewer walking legs visible than candidate A"), "other_candidate_fits_better"),
+            (idea7_v2_reply("none", leader_contradicted=True, evidence="carapace outline differs from candidate A"), "leader_contradicted"),
+        ):
+            with self.subTest(reason=reason):
+                self.rv_text = reply
+                body = self.run_v2().get_json()
+                self.assertEqual(body["certainty"], "unsure")
+                self.assertEqual(
+                    [c["scientific_name"] for c in body["candidates"]],
+                    [c["scientific_name"] for c in before["candidates"]],
+                )
+                rv = body["meta"]["ref_verify"]
+                self.assertEqual((rv["outcome"], rv["reason"]), ("downgraded", reason))
+                self.assertEqual(rv["before_species"], before["candidates"][0]["scientific_name"])
+                self.assertEqual(rv["before_certainty"], before["certainty"])
+                self.assertEqual(rv["best_candidate"]["label"], json.loads(reply)["best"])
+                self.assertIn("evidence", rv["comparison"])
+                self.assertEqual(body["meta"]["answer_final"]["certainty"], "unsure")
+
+    def test_v2_missing_alternative_reference_is_omitted(self):
+        original = self.rv_inat
+
+        def handler(url, params):
+            if url == finfindr_server._OBS_URL and "photo_license" in params and params["taxon_name"] != "Grapsus grapsus":
+                return FakeResponse({"results": [{
+                    "id": 9100, "quality_grade": "research",
+                    "taxon": {"name": params["taxon_name"]},
+                    "photos": [idea7_photo(501, "cc-by-nc")],
+                }]})
+            return original(url, params)
+
+        self.inat_handler = handler
+        body = self.run_v2().get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual(rv["missing_reference_labels"], ["B", "C"])
+        self.assertTrue(all(ref["label"] == "A" for ref in rv["references"]))
+        self.assertLessEqual(len(rv["references"]), 4)
+        self.assertIn("no reference image available", self.prompt_of())
+        self.rv_text = idea7_v2_reply("B", evidence="carapace outline differs")
+        body = self.run_v2().get_json()
+        self.assertNotEqual(body["certainty"], "unsure")
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "best_candidate_without_reference")
+
+    def test_v2_missing_leader_reference_fails_open(self):
+        self.rv_photos = [idea7_photo(101, "cc-by-nc")]
+        before = self.run_v2(on=False).get_json()
+        body = self.run_v2().get_json()
+        self.assertEqual(self.rv_posts, [])
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "no_licensed_reference")
+        self.assert_same_answer(before, body)
+
+    def test_v2_rejects_non_open_licenses_before_send(self):
+        self.rv_photos = [idea7_photo(101, "cc-by-nc"), idea7_photo(102, "cc-by-sa"), idea7_photo(103, None)]
+        body = self.run_v2().get_json()
+        sent = self.sent_refs()
+        self.assertFalse(any("/101/" in url or "/102/" in url or "/103/" in url for url in sent))
+        for ref in body["meta"]["ref_verify"].get("references") or []:
+            self.assertIn(ref["license_code"], ("cc0", "cc-by"))
+
+    def test_v2_prefers_larger_reference_when_dimensions_exist(self):
+        small = idea7_photo(101, "cc0")
+        small["original_dimensions"] = {"width": 200, "height": 150}
+        large = idea7_photo(102, "cc-by")
+        large["original_dimensions"] = {"width": 1200, "height": 900}
+        self.rv_photos = [small, large]
+        body = self.run_v2().get_json()
+        leader = [ref for ref in body["meta"]["ref_verify"]["references"] if ref["label"] == "A"]
+        self.assertEqual(leader[0]["photo_id"], 102)
+
+    def test_v2_model_error_fails_open_without_retry(self):
+        self.rv_status = 500
+        before = self.run_v2(on=False).get_json()
+        body = self.run_v2().get_json()
+        self.assertEqual(len(self.rv_posts), 1)
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "model_error")
+        self.assert_same_answer(before, body)
+
+    def test_v2_does_not_change_old_variant_2_when_v2_is_off(self):
+        os.environ["FINFINDR_REF_VERIFY"] = "1"
+        os.environ["FINFINDR_REF_VERIFY_V2"] = "0"
+        os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+        self.rv_photos = [idea7_photo(101 + i, "cc0") for i in range(5)]
+        self.rv_text = idea7_reply("match", compared_references=[1, 2, 3, 4])
+        body = self.run_rv(on=True).get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual(rv["variant"], 2)
+        self.assertEqual(len(rv["references"]), 4)
+        self.assertNotIn("candidates", rv)
+
+    def test_v2_takes_precedence_over_v1(self):
+        os.environ["FINFINDR_REF_VERIFY"] = "1"
+        os.environ["FINFINDR_REF_VERIFY_VARIANT"] = "2"
+        body = self.run_v2(on=True).get_json()
+        # run_v2 forces V1 env off; turn V1 back on for this request.
+        os.environ["FINFINDR_REF_VERIFY"] = "1"
+        os.environ["FINFINDR_REF_VERIFY_V2"] = "1"
+        body = self.run_rv(on=True).get_json()
+        self.assertEqual(body["meta"]["ref_verify"]["variant"], "v2_candidates")
+
+    def test_v2_decision_rules_directly(self):
+        candidates = [
+            {"label": "A", "scientific_name": "Grapsus grapsus", "role": "leader"},
+            {"label": "B", "scientific_name": "Pachygrapsus socius", "role": "alternative"},
+        ]
+        references = [{"label": "A"}, {"label": "B"}]
+        decide = finfindr_server.ref_verify_v2_decide
+        self.assertEqual(decide(idea7_v2_reply("unclear"), candidates, references)[0], False)
+        self.assertEqual(decide(idea7_v2_reply("B", evidence="leg count differs"), candidates, references)[:2],
+                         (True, "other_candidate_fits_better"))
+        self.assertEqual(decide(idea7_v2_reply("C", evidence="leg count differs"), candidates, references)[1],
+                         "best_candidate_without_reference")
+        self.assertEqual(decide(idea7_v2_reply("none", leader_contradicted=True, evidence="spine count differs"),
+                                candidates, references)[:2], (True, "leader_contradicted"))
+
+    def test_v2_visible_trait_downgrades_despite_angle_or_dead_wording(self):
+        before = self.run_v2(on=False).get_json()
+        for reply, reason in (
+            (idea7_v2_reply("B", trait="leg count", evidence="The dead animal is at a side angle; six walking legs differ from candidate A"),
+             "other_candidate_fits_better"),
+            (idea7_v2_reply("B", trait="angle of carapace edge", leader_contradicted=True, evidence="carapace edge matches candidate B"),
+             "other_candidate_fits_better"),
+            (idea7_v2_reply("C", leader_contradicted=False, evidence="spine count matches candidate C"),
+             "other_candidate_fits_better"),
+            (idea7_v2_reply("C", leader_contradicted=True, evidence="spine count matches candidate C"),
+             "other_candidate_fits_better"),
+            (idea7_v2_reply("none", leader_contradicted=True, trait="spine count on dead animal",
+                            evidence="From this angle the animal shows no dorsal spines"),
+             "leader_contradicted"),
+        ):
+            with self.subTest(reply=reply):
+                self.rv_text = reply
+                body = self.run_v2().get_json()
+                rv = body["meta"]["ref_verify"]
+                self.assertEqual(body["certainty"], "unsure")
+                self.assertEqual(body["candidates"][0]["scientific_name"], before["candidates"][0]["scientific_name"])
+                self.assertEqual((rv["outcome"], rv["reason"], rv["downgrade_reason"]), ("downgraded", reason, reason))
+                self.assertIs(rv["comparison"]["trait_visible_in_both"], True)
+
+    def test_v2_requires_trait_visible_in_both_exactly_true(self):
+        before = self.run_v2(on=False).get_json()
+        values = [False, None, "true", "True", 1, 0, [], {}]
+        cases = [("value", value) for value in values] + [("missing", None)]
+        for kind, value in cases:
+            for base in (
+                json.loads(idea7_v2_reply("B", evidence="leg count differs at this angle")),
+                json.loads(idea7_v2_reply("none", leader_contradicted=True, evidence="dead animal has no dorsal spines")),
+            ):
+                with self.subTest(kind=kind, value=value, best=base["best"]):
+                    data = dict(base)
+                    if kind == "missing":
+                        data.pop("trait_visible_in_both")
+                    else:
+                        data["trait_visible_in_both"] = value
+                    self.rv_text = json.dumps(data)
+                    body = self.run_v2().get_json()
+                    rv = body["meta"]["ref_verify"]
+                    self.assert_same_answer(before, body)
+                    self.assertEqual(rv["reason"], "trait_not_visible_in_both")
+                    self.assertIsNone(rv["downgrade_reason"])
+                    if kind == "value" and isinstance(value, bool):
+                        self.assertIs(rv["comparison"]["trait_visible_in_both"], value)
+                    else:
+                        self.assertIn("trait_visible_in_both", rv["comparison"])
+                        self.assertIsNone(rv["comparison"]["trait_visible_in_both"])
+
+    def test_v2_inconsistent_and_unclear_replies_leave_answer(self):
+        before = self.run_v2(on=False).get_json()
+        self.rv_text = idea7_v2_reply("A", leader_contradicted=True, evidence="spine count differs")
+        body = self.run_v2().get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assert_same_answer(before, body)
+        self.assertEqual((rv["outcome"], rv["reason"]), ("unchanged", "inconsistent_reply"))
+        self.assertIsNone(rv["downgrade_reason"])
+
+        candidates = [
+            {"label": "A", "scientific_name": "Grapsus grapsus", "role": "leader"},
+            {"label": "B", "scientific_name": "Pachygrapsus socius", "role": "alternative"},
+            {"label": "C", "scientific_name": "Eriphia squamata", "role": "alternative"},
+        ]
+        references = [{"label": "A"}, {"label": "B"}, {"label": "C"}]
+        decide = finfindr_server.ref_verify_v2_decide
+        self.assertEqual(decide(idea7_v2_reply("unclear", leader_contradicted=True), candidates, references)[:2],
+                         (False, "unclear"))
+        self.assertEqual(decide(idea7_v2_reply("none", leader_contradicted=False), candidates, references)[:2],
+                         (False, "no_clear_alternative"))
+        for best, extra in (("B", {}), ("none", {"leader_contradicted": True})):
+            for changes in (
+                {"decisive": False}, {"basis": "image_conditions"}, {"trait_type": "color"},
+                {"trait": ""}, {"trait": "  "}, {"evidence": ""}, {"evidence": None},
+            ):
+                with self.subTest(best=best, changes=changes):
+                    self.assertFalse(decide(idea7_v2_reply(best, **dict(extra, **changes)), candidates, references)[0])
+            self.assertTrue(decide(idea7_v2_reply(best, **extra), candidates, references)[0])
+        self.assertEqual(
+            decide(idea7_v2_reply("B", leader_contradicted=True), candidates, [{"label": "A"}])[:2],
+            (False, "best_candidate_without_reference"),
+        )
+
+    def test_v2_sends_same_user_image_as_v1(self):
+        upload = jpeg_bytes(1400, 1000)
+        prepared = finfindr_server.prepare_image(upload)[0]
+
+        def user_image():
+            content = self.rv_posts[-1]["json"]["input"][0]["content"]
+            return next(p for p in content if p.get("type") == "input_image")
+
+        self.rv_text = idea7_reply("match")
+        os.environ["FINFINDR_REF_VERIFY_V2"] = "0"
+        v1 = self.run_rv(on=True, image=(io.BytesIO(upload), "reef.jpg")).get_json()
+        self.assertEqual(v1["meta"]["ref_verify"]["variant"], 1)
+        self.assertEqual(len(self.rv_posts), 1)
+        v1_image = user_image()
+
+        self.rv_text = idea7_v2_reply()
+        v2 = self.run_v2(on=True, image=(io.BytesIO(upload), "reef.jpg")).get_json()
+        self.assertEqual(v2["meta"]["ref_verify"]["variant"], "v2_candidates")
+        self.assertEqual(len(self.rv_posts), 2)
+        v2_image = user_image()
+
+        self.assertEqual(v2_image, v1_image)
+        sent = base64.b64decode(v2_image["image_url"].split(",", 1)[1])
+        self.assertEqual(sent, prepared)
+        with Image.open(io.BytesIO(sent)) as image:
+            self.assertGreater(max(image.size), 768)
+
+    def test_v2_prompt_defines_none_and_visible_trait(self):
+        self.run_v2()
+        prompt = self.prompt_of()
+        self.assertIn("Answer best = none when no listed candidate fits the animal.", prompt)
+        self.assertIn(
+            "Set trait_visible_in_both = true only when the trait is clearly visible on the user's animal "
+            "and on the reference photos being compared.",
+            prompt,
+        )
+        self.assertIn('"trait_visible_in_both": true | false', prompt)
+
+    def test_v2_schema_records_candidates_refs_best_and_times(self):
+        body = self.run_v2().get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual([c["label"] for c in rv["candidates_considered"]], ["A", "B", "C"])
+        self.assertEqual(rv["candidates_searched"], ["Grapsus grapsus", "Pachygrapsus socius", "Eriphia squamata"])
+        self.assertTrue(rv["references_sent"])
+        self.assertEqual(len(rv["references_sent"]), len(rv["references"]))
+        self.assertLessEqual(len(rv["references_sent"]), 4)
+        labels = [ref["label"] for ref in rv["references_sent"]]
+        self.assertEqual(labels[0], "A")
+        self.assertIn("B", labels)
+        self.assertIn("C", labels)
+        # One photo per distinct candidate before extra leader photos.
+        first_extra = next((i for i, label in enumerate(labels) if labels[:i].count("A") and label == "A" and i > 0), None)
+        if first_extra is not None:
+            self.assertTrue({"B", "C"} <= set(labels[:first_extra]) or set(labels[:first_extra]) >= {"B", "C"})
+        for ref in rv["references_sent"]:
+            for key in ("scientific_name", "photo_id", "observation_id", "url", "source_url", "license_code", "attribution", "label"):
+                self.assertIn(key, ref)
+            self.assertIn(ref["license_code"], ("cc0", "cc-by"))
+            self.assertTrue(str(ref["url"]).startswith("https://"))
+        for ref in rv["references_fetched"]:
+            self.assertIn("sent", ref)
+            self.assertIn("exclusion_reason", ref)
+        self.assertEqual(rv["best_candidate"]["label"], "A")
+        self.assertTrue(rv["evidence"])
+        self.assertIsNone(rv["downgrade_reason"])
+        self.assertIsInstance(rv["fetch_ms"], int)
+        self.assertIsInstance(rv["model_ms"], int)
+        self.assertIsInstance(rv["ms"], int)
+        self.assertGreaterEqual(rv["ms"], rv["fetch_ms"])
+        self.assertEqual(body.get("stage"), "finalized")
+        self.assertEqual(body["meta"]["job_stage"], "finalized")
+
+    def test_v2_downgrade_reason_is_recorded(self):
+        self.rv_text = idea7_v2_reply("B", evidence="leg count differs from candidate A")
+        body = self.run_v2().get_json()
+        rv = body["meta"]["ref_verify"]
+        self.assertEqual(rv["downgrade_reason"], "other_candidate_fits_better")
+        self.assertEqual(rv["best_candidate"]["label"], "B")
+        self.assertEqual(rv["best_candidate"]["scientific_name"], "Pachygrapsus socius")
+
+    def test_v2_off_has_no_stage_telemetry(self):
+        body = self.run_v2(on=False).get_json()
+        self.assertNotIn("stage", body)
+        self.assertNotIn("job_stage", body["meta"])
+        self.assertNotIn("ref_verify", body["meta"])
+
+    def test_v2_async_status_returns_persisted_stage(self):
+        os.environ["FINFINDR_EVAL_OVERRIDE"] = "1"
+        os.environ["FINFINDR_EVAL_TOKEN"] = "idea7-fake-eval-token"
+        response = self.run_v2(on=None, sync="0", headers={
+            "X-FinFindr-Eval-Token": "idea7-fake-eval-token",
+            "X-FinFindr-Eval-Flags": "REF_VERIFY_V2=1",
+        })
+        self.assertEqual(response.status_code, 202)
+        job = response.get_json()["job_id"]
+        deadline = time.time() + 8
+        state = {}
+        while time.time() < deadline:
+            state = self.client.get("/identify/status/" + job).get_json()
+            if state.get("status") in ("done", "timeout"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(state.get("status"), "done")
+        self.assertEqual(state.get("stage"), "finalized")
+        self.assertEqual(state["result"]["meta"]["ref_verify"]["variant"], "v2_candidates")
+        self.assertEqual(state["result"]["meta"]["job_stage"], "finalized")
+
+    def test_v2_async_off_status_has_no_stage(self):
+        response = self.run_v2(on=False, sync="0")
+        self.assertEqual(response.status_code, 202)
+        job = response.get_json()["job_id"]
+        deadline = time.time() + 8
+        state = {}
+        while time.time() < deadline:
+            state = self.client.get("/identify/status/" + job).get_json()
+            if state.get("status") in ("done", "timeout"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(state.get("status"), "done")
+        self.assertNotIn("stage", state)
+        self.assertNotIn("job_stage", state["result"]["meta"])
+
+    def test_v2_whole_job_timeout_keeps_persisted_stage(self):
+        job_id = "v2stagetimeout"
+        finfindr_server.job_write(job_id, {
+            "id": job_id,
+            "status": "running",
+            "progress": "Identifying",
+            "created_at": time.time() - 10000,
+            "result": None,
+            "v2_stage_enabled": True,
+            "stage": "reference_model",
+            "stage_before_species": "Grapsus grapsus",
+            "stage_before_certainty": "likely",
+        })
+        state = self.client.get("/identify/status/" + job_id).get_json()
+        self.assertEqual(state["status"], "timeout")
+        self.assertEqual(state["stage"], "reference_model")
+        self.assertEqual(state["result"]["meta"]["job_stage"], "reference_model")
+        self.assertEqual(state["result"]["meta"]["job_stage_before"]["before_species"], "Grapsus grapsus")
+
+        off_id = "offstagetimeout"
+        finfindr_server.job_write(off_id, {
+            "id": off_id,
+            "status": "running",
+            "progress": "Identifying",
+            "created_at": time.time() - 10000,
+            "result": None,
+        })
+        off = self.client.get("/identify/status/" + off_id).get_json()
+        self.assertEqual(off["status"], "timeout")
+        self.assertNotIn("stage", off)
+        self.assertNotIn("job_stage", off["result"]["meta"])
+
+    def test_v2_excludes_input_observation_on_taxa_path(self):
+        self.rv_photos = []
+        self.rv_taxa = {
+            "name": "Grapsus grapsus",
+            "rank": "species",
+            "default_photo": dict(idea7_photo(700, "cc0"), observation_id=555),
+            "taxon_photos": [{"observation_id": 555, "photo": idea7_photo(701, "cc-by")}],
+        }
+        body = self.run_v2(exclude_observation_id="555").get_json()
+        self.assertEqual(self.rv_posts, [])
+        self.assertEqual(body["meta"]["ref_verify"]["reason"], "no_licensed_reference")
+
+    def test_v2_taxa_photo_without_observation_id_is_not_excluded_by_observation(self):
+        self.rv_photos = []
+        self.rv_taxa = {
+            "name": "Grapsus grapsus",
+            "rank": "species",
+            "default_photo": idea7_photo(700, "cc0"),
+        }
+        body = self.run_v2(exclude_observation_id="555").get_json()
+        refs = body["meta"]["ref_verify"].get("references_sent") or []
+        self.assertTrue(refs)
+        self.assertIsNone(refs[0]["observation_id"])
+
+
+for _name in ['test_idea7_default_off_and_allowlist', 'test_idea7_flag_off_does_no_reference_work', 'test_idea7_flag_off_matches_current_staging_golden', 'test_idea7_each_license_code_on_observation_photos', 'test_idea7_each_license_code_on_taxa_fallback', 'test_idea7_mixed_photos_filter_before_selecting', 'test_idea7_final_send_rechecks_license', 'test_idea7_clear_mismatch_downgrades_with_verify_off', 'test_idea7_non_decisive_replies_leave_answer_unchanged', 'test_idea7_model_errors_fail_open_without_retry', 'test_idea7_reference_fetch_errors_fail_open', 'test_idea7_hard_timeouts_fail_open', 'test_idea7_no_time_and_invalid_config_fail_open', 'test_idea7_never_raises_certainty_or_changes_species', 'test_idea7_unsure_match_stays_unsure_end_to_end', 'test_idea7_existing_verify_on_confident_path', 'test_idea7_eval_override_is_per_request_and_authenticated', 'test_idea7_async_override', 'test_idea7_excludes_evaluation_observation_and_wrong_species', 'test_idea7_uses_cached_inat_fetch', 'test_idea7_variant_2_and_3', 'test_idea7_always_uses_grok_with_anthropic_enabled', 'test_idea7_early_gates_and_nature_off_skip', 'test_idea7_before_snapshot_on_keep_downgrade_skip_and_failure', 'test_idea7_preserves_blocked_uncertain_identification', 'test_idea7_downgrade_clears_confident_discovery', 'test_idea7_downgrade_clears_not_in_region', 'test_idea7_downgrade_clears_notable_range_note']:
+    setattr(RefVerifyV2Tests, _name, None)
