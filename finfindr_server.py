@@ -26,6 +26,8 @@ from requests.adapters import HTTPAdapter
 from PIL import Image, ImageOps
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
+import soc_bioclip
+
 logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
@@ -8911,7 +8913,40 @@ def run_ref_verify_v2(jpeg_bytes, shown, certainty, api_key, request_started, ex
 
 
 
-EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY", "REF_VERIFY_V2")
+# --- Sea of Cortez BioCLIP 2 name-fixing step (attempted change, default OFF) ----------
+# When FINFINDR_SOC_BIOCLIP=1 (or SOC_BIOCLIP=1 via X-FinFindr-Eval-Flags), compares
+# Sea of Cortez medium/low named answers against precomputed species-average BioCLIP 2
+# centroids restricted to Grok's own candidates, switching only if margin >= 0.03.
+# Never touches high/confident answers and never fills "not sure"/unsure answers.
+# When OFF: zero ML imports, zero extra metadata, responses are byte-identical to base.
+SOC_BIOCLIP_FLAG = soc_bioclip.SOC_BIOCLIP_FLAG
+
+
+def soc_bioclip_enabled():
+    """FINFINDR_SOC_BIOCLIP=1 enables Sea of Cortez BioCLIP 2 name-fixing. Default OFF."""
+    forced = _eval_forced(SOC_BIOCLIP_FLAG)
+    if forced is not None:
+        return forced
+    flag = (os.environ.get(SOC_BIOCLIP_FLAG, "0") or "0").strip().lower()
+    return flag in ("1", "true", "on", "yes")
+
+
+def _promote_soc_bioclip_candidate(shown, winner):
+    """Move or insert the winning candidate to index 0 of shown without raising certainty."""
+    winner_norm = soc_bioclip.normalize_species_name(winner.get("scientific_name") or "")
+    rest = []
+    chosen = None
+    for item in shown or []:
+        if isinstance(item, dict) and soc_bioclip.normalize_species_name(item.get("scientific_name") or "") == winner_norm and chosen is None:
+            chosen = dict(item)
+        else:
+            rest.append(item)
+    if chosen is None:
+        chosen = dict(winner)
+    return [chosen] + rest
+
+
+EVAL_OVERRIDE_FLAGS = ("UNSURE_PROMOTE", "NOT_IN_REGION", "LOOKALIKE_PASS", "FIRST_GUESS", "LAND_NOT_MARINE", "SKIP_OFFLIST_FOLLOWUP", "TIMEOUT_UNSURE", "TRAIT_HINTS", "LONG_WAIT", "AGREEMENT_CHECK", "TRAIT_HINTS_WIDE", "LAND_TEXT_GUARD", "TRAIT_HINTS_GROUP", "ANTHROPIC", "REF_VERIFY", "REF_VERIFY_V2", "SOC_BIOCLIP")
 EVAL_TOKEN_HEADER = "X-FinFindr-Eval-Token"
 EVAL_FLAGS_HEADER = "X-FinFindr-Eval-Flags"
 _EVAL_FLAGS_HEADER_MAX = 200
@@ -9063,6 +9098,9 @@ def flags_snapshot():
         if ref_verify_v2_enabled():
             # Idea 7 V2: listed only when on, so a flag-off body is byte-identical to the base.
             snapshot["REF_VERIFY_V2"] = True
+        if soc_bioclip_enabled():
+            # Sea of Cortez BioCLIP 2 name-fix: listed only when on, so flag-off is byte-identical.
+            snapshot["SOC_BIOCLIP"] = True
     finally:
         _EVAL_OVERRIDES.reset(token)
     return snapshot
@@ -9948,6 +9986,8 @@ def _identify_with_nature(
         body["meta"] = meta
         if ref_verify_any_enabled() and isinstance(body.get("meta"), dict):
             body["meta"]["ref_verify"] = ref_verify_skip_meta("model_failed")
+        if soc_bioclip_enabled() and isinstance(body.get("meta"), dict):
+            body["meta"]["soc_bioclip"] = soc_bioclip.skip_meta("model_failed", region_id=region["id"])
         return jsonify(body), status
 
     narrative_data = {}
@@ -9998,6 +10038,8 @@ def _identify_with_nature(
             log_first_guess_decision(fg_decision)
         if ref_verify_any_enabled():
             meta["ref_verify"] = ref_verify_skip_meta("photo_unusable")
+        if soc_bioclip_enabled():
+            meta["soc_bioclip"] = soc_bioclip.skip_meta("photo_unusable", region_id=region["id"])
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
             region_label=region_label,
@@ -10065,6 +10107,8 @@ def _identify_with_nature(
             log_first_guess_decision(fg_decision)
         if ref_verify_any_enabled():
             meta["ref_verify"] = ref_verify_skip_meta("not_marine")
+        if soc_bioclip_enabled():
+            meta["soc_bioclip"] = soc_bioclip.skip_meta("not_marine", region_id=region["id"])
         _log_identification(region["id"], meta)
         return jsonify(_result_payload(
             region_label=region_label,
@@ -10705,6 +10749,33 @@ def _identify_with_nature(
             ))
         except Exception:
             app.logger.warning("ff34 feature meta failed", exc_info=True)
+    if soc_bioclip_enabled():
+        sb_winner, sb_meta = soc_bioclip.run_name_fix(
+            jpeg_bytes=jpeg_bytes,
+            region_id=region["id"],
+            shown=shown,
+            certainty=certainty,
+            no_match=bool(no_match),
+            model_candidates=(result or {}).get("model_candidates"),
+            identify_confidence_before_verify=identify_confidence_before_verify,
+            leading_before_verify=leading_before_verify,
+        )
+        if sb_winner is not None and sb_meta.get("changed") and certainty != "unsure":
+            shown = _promote_soc_bioclip_candidate(shown, sb_winner)
+            if shown and text:
+                text = _set_field(text, "Scientific name", shown[0].get("scientific_name") or "")
+                text = _set_field(text, "Common name", shown[0].get("common_name") or "")
+                text = _set_field(text, "Confidence", shown[0].get("confidence") or "medium")
+            if isinstance(meta.get("answer_final"), dict):
+                meta["answer_final"] = dict(
+                    meta["answer_final"],
+                    name=shown[0].get("scientific_name") or "",
+                )
+            # Clear stale discovery/range annotations computed for the previous species.
+            discovery = None
+            notable_note = ""
+            not_in_region = None
+        meta["soc_bioclip"] = sb_meta
     ref_verify_v2_set_stage("base_processing")
     if ref_verify_any_enabled():
         # Idea 7: last decision step, independent of the existing verify=0/1 setting.
@@ -10783,6 +10854,7 @@ def _warm_species_cache():
 
 
 _start_species_prefetch()
+soc_bioclip.preload_if_enabled(app.logger)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+# Sea of Cortez BioCLIP 2 name-fixing step (attempted change, default OFF).
+# Installed by the unchanged Render build command via "-r requirements-bioclip.txt" in requirements.txt.
+# CPU-only PyTorch wheels only: the "+cpu" local versions exist only on the PyTorch CPU index,
+# so pip cannot fall back to the CUDA builds on PyPI.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.16.0+cpu
+torchvision==0.29.1+cpu
+open-clip-torch==4.3.0
+safetensors>=0.4
+numpy>=1.26
+huggingface-hub>=0.23
