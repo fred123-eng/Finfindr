@@ -2838,7 +2838,41 @@ def _http_get_bounded(url, params, headers, timeout):
     return holder.get("resp")
 
 
+_SOC_TARGET_AUDIT = contextvars.ContextVar("soc_target_audit", default=None)
+
+
+def _soc_target_error(check, exc):
+    kind = type(exc).__name__
+    if isinstance(exc, (TimeoutError, requests.Timeout)):
+        return check + "_timeout:" + kind
+    return check + "_error:" + kind
+
+
 def _inat_get(url, params, timeout, headers):
+    audit = _SOC_TARGET_AUDIT.get()
+    if audit is None:
+        return _inat_get_impl(url, params, timeout, headers)
+    if "marinespecies.org" in url or "/taxa" in url:
+        check = "habitat"
+    elif "api.inaturalist.org" in url and "/observations" in url:
+        check = "range"
+    else:
+        check = "external_range"
+    try:
+        payload = _inat_get_impl(url, params, timeout, headers)
+    except Exception as exc:
+        reason = _soc_target_error(check, exc)
+        if reason not in audit:
+            audit.append(reason)
+        raise
+    if payload is None:
+        reason = check + "_lookup_unavailable"
+        if reason not in audit:
+            audit.append(reason)
+    return payload
+
+
+def _inat_get_impl(url, params, timeout, headers):
     """One paced external GET. Successful JSON is cached for hours. 429s are retried."""
     if not nature_data_enabled():
         return None
@@ -6999,6 +7033,7 @@ def apply_discovery_range_checks(
     discovery_checked,
     off_list_proposed,
     rule,
+    check_target_anyway=False,
 ):
     """Apply the discovery / off-list range checks to the current top answer.
 
@@ -7007,8 +7042,8 @@ def apply_discovery_range_checks(
     flags the same way the inline branch did.
     """
     attempted = bool(
-    discover and focus and photo_quality == "good" and lat is not None and lng is not None
-    and _time_left(request_started) >= 3 and not ff28_p2_fired
+    discover and focus and (photo_quality == "good" or check_target_anyway) and lat is not None and lng is not None
+    and _time_left(request_started) >= 3 and (not ff28_p2_fired or check_target_anyway)
     )
     if attempted:
         record_count = count_research_records(
@@ -9075,7 +9110,28 @@ def _soc_bioclip_certainty_rank(value):
     return {"unsure": 0, "no_match": 0, "likely": 1, "confident": 2}.get((value or "").strip().lower(), 0)
 
 
-def soc_bioclip_target_range_check(
+def soc_bioclip_target_range_check(*args, **kwargs):
+    """Fail closed: any error, timeout or missing data blocks the switch."""
+    audit = []
+    token = _SOC_TARGET_AUDIT.set(audit)
+    try:
+        blocked, snapshot = _soc_bioclip_target_range_check_impl(*args, **kwargs)
+        if not isinstance(blocked, list) or not isinstance(snapshot, dict):
+            return ["range_check_no_data"], {}
+        blocked = list(blocked)
+        for reason in audit:
+            if reason not in blocked:
+                blocked.append(reason)
+        if not snapshot and not blocked:
+            blocked.append("range_check_no_data")
+        return blocked, snapshot
+    except Exception as exc:
+        return [_soc_target_error("range_check", exc)], {}
+    finally:
+        _SOC_TARGET_AUDIT.reset(token)
+
+
+def _soc_bioclip_target_range_check_impl(
     winner,
     shown,
     certainty,
@@ -9106,8 +9162,22 @@ def soc_bioclip_target_range_check(
     """
     import copy
 
+    if not isinstance(winner, dict) or not (winner.get("scientific_name") or "").strip():
+        return ["range_check_no_data:target"], {}
     trial = _promote_soc_bioclip_candidate(copy.deepcopy(list(shown or [])), copy.deepcopy(winner))
     focus = (trial[0].get("scientific_name") or "") if trial else ""
+    missing = []
+    if not focus.strip():
+        missing.append("range_check_no_data:target")
+    if not isinstance(species, (list, tuple)) or not species or not all(
+        isinstance(item, dict) and isinstance(item.get("scientific"), str) and item.get("scientific").strip()
+        for item in species
+    ):
+        missing.append("off_list_no_data:species_list")
+    if not trial or not isinstance(trial[0].get("off_list"), bool):
+        missing.append("off_list_no_data:target_flag")
+    if missing:
+        return missing, {}
     rule = range_rule()
     evidence = []
     discovery = None
@@ -9142,9 +9212,14 @@ def soc_bioclip_target_range_check(
             discovery_checked=discovery_checked,
             off_list_proposed=off_list_proposed,
             rule=rule,
+            # A switch target needs radius data even when a normal answer skips
+            # discovery because of photo quality or an earlier processing step.
+            check_target_anyway=True,
         )
     except Exception as exc:
-        return ["range_check_error:" + type(exc).__name__], {}
+        return [_soc_target_error("discovery", exc)], {}
+    if not isinstance(disc, dict) or not isinstance(disc.get("shown"), list) or not disc.get("shown"):
+        return ["discovery_no_data"], {}
     trial = disc["shown"]
     cert = disc["certainty"]
     discovery = disc["discovery"]
@@ -9152,14 +9227,49 @@ def soc_bioclip_target_range_check(
     evidence = disc["evidence"]
     record_count = disc["record_count"]
 
-    inland = bool(
-        not_in_region_enabled(debug, fields.get("not_in_region"))
-        and not nature_off
-        and not no_match
-        and focus
-        and not species_on_list(focus, species)
-        and taxon_is_freshwater_or_inland(focus)
-    )
+    habitat_failures = []
+
+    def require_habitat(check):
+        habitat = _worms_habitat(focus)
+        if not isinstance(habitat, dict) or not any(
+            habitat.get(k) is not None for k in ("marine", "freshwater", "brackish", "terrestrial")
+        ):
+            habitat_failures.append(check + "_no_data:habitat")
+            return
+        if habitat.get("terrestrial") is True or habitat.get("marine") is True:
+            return
+        taxon = fetch_inat_taxon(focus)
+        if not isinstance(taxon, dict) or not taxon:
+            habitat_failures.append(check + "_no_data:taxon")
+            return
+        names = _ancestor_names(taxon)
+        iconic = str(taxon.get("iconic_taxon_name") or "").strip().lower()
+        if iconic in LAND_ICONIC_TAXA or (names & LAND_ICONIC_TAXA):
+            return
+        if not _ancestors_resolved(taxon):
+            habitat_failures.append(check + "_no_data:taxon_ancestors")
+        if habitat.get("marine") is None:
+            habitat_failures.append(check + "_no_data:habitat")
+
+    try:
+        nir_on = not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off
+        if nir_on and not no_match and focus and not species_on_list(focus, species):
+            require_habitat("inland_off_list")
+        inland = False
+        if nir_on and not no_match and focus:
+            listed = species_on_list(focus, species)
+            if not isinstance(listed, bool):
+                return ["off_list_no_data"], {}
+            if not listed:
+                inland = taxon_is_freshwater_or_inland(focus)
+                if not isinstance(inland, bool):
+                    return ["inland_off_list_no_data"], {}
+        elif focus:
+            listed = species_on_list(focus, species)
+            if not isinstance(listed, bool):
+                return ["off_list_no_data"], {}
+    except Exception as exc:
+        return [_soc_target_error("inland_off_list", exc)], {}
     focus_off_list = bool(trial and trial[0].get("off_list"))
     if focus_off_list and not (discovery and discovery.get("type") == "possible_range_extension"):
         if not inland:
@@ -9174,24 +9284,52 @@ def soc_bioclip_target_range_check(
     not_in_region = None
     decision = None
     if not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off:
-        decision, not_in_region = evaluate_not_in_region(
-            focus=focus,
-            common=(trial[0].get("common_name") or "") if trial else "",
-            species=species,
-            no_match=no_match,
-            region=region,
-            lat=lat,
-            lng=lng,
-            location_fallback=location_fallback,
-            certainty=cert,
-            record_count=record_count,
-        )
+        try:
+            if not no_match and focus and not species_on_list(focus, species):
+                require_habitat("not_in_region")
+            decision, not_in_region = evaluate_not_in_region(
+                focus=focus,
+                common=(trial[0].get("common_name") or "") if trial else "",
+                species=species,
+                no_match=no_match,
+                region=region,
+                lat=lat,
+                lng=lng,
+                location_fallback=location_fallback,
+                certainty=cert,
+                record_count=record_count,
+            )
+            if not isinstance(decision, dict) or decision.get("reason") in (
+                None, "", "no_focus", "no_real_region_name"
+            ):
+                habitat_failures.append("not_in_region_no_data:decision")
+        except Exception as exc:
+            return [_soc_target_error("not_in_region", exc)], {}
         if not_in_region and discovery and discovery.get("type") in ("possible_range_extension", "off_list"):
             discovery = None
 
     blocked = []
-    if disc["attempted"] and record_count is None:
+    if not disc.get("attempted") or record_count is None:
         blocked.append("discovery_not_checked")
+    elif isinstance(record_count, bool) or not isinstance(record_count, int) or record_count < 0:
+        blocked.append("range_check_no_data:records_in_radius")
+    if not disc.get("attempted"):
+        if lat is None or lng is None:
+            blocked.append("range_check_no_data:location")
+        elif not discover:
+            blocked.append("discovery_no_data:disabled")
+        elif _time_left(request_started) < 3:
+            blocked.append("discovery_timeout")
+    if not isinstance(trial[0].get("off_list"), bool):
+        blocked.append("off_list_no_data:target_flag")
+    if "external_range=unknown" in evidence:
+        blocked.append("discovery_no_data:external_range")
+    for reason in habitat_failures:
+        if reason not in blocked:
+            blocked.append(reason)
+    left = call_time_left()
+    if (request_started is not None and _time_left(request_started) <= 0) or (left is not None and left <= 0):
+        blocked.append("range_check_timeout")
     if focus_off_list:
         blocked.append("off_list")
     if inland:
@@ -9217,6 +9355,14 @@ def soc_bioclip_target_range_check(
         "discovery_checked": disc["discovery_checked"],
         "focus_off_list": focus_off_list,
     }
+    if (photo_quality != "good" or ff28_p2_fired) and not blocked:
+        # The extra lookup only established that switching is safe. Keep the
+        # output fields of a direct answer that skips discovery.
+        snapshot["evidence"] = []
+        snapshot["record_count"] = None
+        snapshot["discovery_checked"] = False
+        if decision is not None:
+            snapshot["not_in_region_decision"] = dict(decision, records_in_radius=None)
     return blocked, snapshot
 
 
@@ -11008,6 +11154,8 @@ def _identify_with_nature(
                 region=region,
                 location_fallback=location_fallback,
             )
+            if not isinstance(blocked, list) or (not blocked and not target_range):
+                blocked = ["range_check_no_data"]
             if blocked:
                 sb_meta["outcome"] = "kept"
                 sb_meta["reason"] = "blocked_range_check"

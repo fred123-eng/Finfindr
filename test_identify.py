@@ -10720,10 +10720,11 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(bad_resp.status_code, 403)
 
         # Authenticated request with SOC_BIOCLIP=1 turns it on for this request only
-        with patch("soc_bioclip.load_centroids", return_value=table), patch("soc_bioclip.load_encoder", return_value=enc_bundle):
+        with patch("soc_bioclip.load_centroids", return_value=table), patch("soc_bioclip.load_encoder", return_value=enc_bundle),              patch("finfindr_server.count_research_records", return_value=5):
             resp_on = self.client.post(
                 "/identify",
-                data={"image": (io.BytesIO(jpeg_bytes()), "fish.jpg"), "region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0"},
+                data={"image": (io.BytesIO(jpeg_bytes()), "fish.jpg"), "region": "sea-of-cortez", "sync": "1", "debug": "1", "verify": "0",
+                      "lat": "24.2", "lng": "-110.3"},
                 content_type="multipart/form-data",
                 headers={"X-FinFindr-Eval-Token": "soc-test-token", "X-FinFindr-Eval-Flags": "SOC_BIOCLIP=1"},
             )
@@ -11240,3 +11241,212 @@ class SocBioclipTests(Ff47GoldenBase):
         with self.assertRaises(TimeoutError):
             soc_bioclip._download_with_time_limit(slow, 0.05)
         self.assertLess(time.monotonic() - started, 1.5)
+
+
+    def _failclosed_check(self, overrides=None, patches=None, winner=None):
+        import time
+        from contextlib import ExitStack
+        fs = finfindr_server
+        winner = winner if winner is not None else {
+            "scientific_name": "Halichoeres dispilus", "common_name": "Chameleon wrasse",
+            "confidence": "medium", "off_list": False,
+        }
+        kwargs = dict(
+            discover=True, photo_quality="good", lat=24.2, lng=-110.3,
+            request_started=time.monotonic(), ff28_p2_fired=False, exclude_observation=None,
+            species=[{"scientific": "Thalassoma lucasanum", "common": "Cortez rainbow wrasse"}],
+            strong_id=False, verification=None, verify_used=False, no_match=False,
+            debug=True, fields={"not_in_region": "1"}, nature_off=False,
+            region={"id": "sea-of-cortez", "label": "Sea of Cortez"}, location_fallback=False,
+        )
+        kwargs.update(overrides or {})
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(fs, "count_research_records", return_value=5))
+            stack.enter_context(patch.object(fs, "_worms_habitat", return_value={
+                "marine": False, "freshwater": False, "brackish": True, "terrestrial": False}))
+            stack.enter_context(patch.object(fs, "fetch_inat_taxon", return_value={
+                "name": "Halichoeres dispilus", "iconic_taxon_name": "Actinopterygii",
+                "ancestors": [{"name": "Actinopterygii"}, {"name": "Labridae"}]}))
+            for name, value in (patches or {}).items():
+                if callable(value) and not isinstance(value, Exception):
+                    stack.enter_context(patch.object(fs, name, side_effect=value))
+                elif isinstance(value, Exception):
+                    stack.enter_context(patch.object(fs, name, side_effect=value))
+                else:
+                    stack.enter_context(patch.object(fs, name, return_value=value))
+            return fs.soc_bioclip_target_range_check(winner, [dict(winner)], "likely", **kwargs)
+
+    def test_soc_bioclip_failclosed_control_is_clean(self):
+        blocked, snapshot = self._failclosed_check()
+        self.assertEqual(blocked, [])
+        self.assertEqual(snapshot["record_count"], 5)
+        blocked, _ = self._failclosed_check({"photo_quality": "poor"})
+        self.assertEqual(blocked, [])
+
+    def _failclosed_end_to_end(self, function_name, failure=None, value=None, target_only=False):
+        import requests
+        fs = finfindr_server
+        table, enc = self._range_switch_setup()
+        orig = getattr(fs, function_name)
+
+        def failing(*args, **kwargs):
+            if failure is not None:
+                raise failure
+            return value
+
+        counts = {"target": 0}
+        def count(scientific, *args, **kwargs):
+            if (scientific or "").lower() == "halichoeres dispilus":
+                counts["target"] += 1
+                if function_name == "count_research_records":
+                    return failing()
+                return 5
+            return 5
+
+        original_habitat = fs._worms_habitat
+        def habitat(scientific, *args, **kwargs):
+            if (scientific or "").lower() == "halichoeres dispilus" and function_name == "_worms_habitat":
+                return failing()
+            return {"marine": True, "freshwater": False, "brackish": False, "terrestrial": False}
+
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            stack.enter_context(patch("soc_bioclip.load_centroids", return_value=table))
+            stack.enter_context(patch("soc_bioclip.load_encoder", return_value=enc))
+            stack.enter_context(patch.object(fs, "count_research_records", side_effect=count))
+            stack.enter_context(patch.object(fs, "_worms_habitat", side_effect=habitat))
+            if function_name not in ("count_research_records", "_worms_habitat"):
+                active = {"on": False}
+                real_check = fs._soc_bioclip_target_range_check_impl
+                def check(*args, **kwargs):
+                    active["on"] = True
+                    try:
+                        return real_check(*args, **kwargs)
+                    finally:
+                        active["on"] = False
+                def during(*args, **kwargs):
+                    if active["on"]:
+                        return failing()
+                    return orig(*args, **kwargs)
+                stack.enter_context(patch.object(fs, "_soc_bioclip_target_range_check_impl", side_effect=check))
+                stack.enter_context(patch.object(fs, function_name, side_effect=during))
+            body = self.post_photo(region="sea-of-cortez", verify="0", lat="24.2", lng="-110.3",
+                                   debug="1", not_in_region="1").get_json()
+        return body
+
+    def test_soc_bioclip_failclosed_exception_timeout_and_no_data_each_check(self):
+        import requests
+        checks = {
+            "range and discovery": "count_research_records",
+            "off-list": "species_on_list",
+            "inland": "taxon_is_freshwater_or_inland",
+            "not-in-region": "evaluate_not_in_region",
+            "discovery": "apply_discovery_range_checks",
+        }
+        for check, function_name in checks.items():
+            for kind in ("exception", "timeout", "no data"):
+                with self.subTest(check=check, kind=kind):
+                    if kind == "exception":
+                        body = self._failclosed_end_to_end(function_name, failure=RuntimeError("check failed"))
+                    elif kind == "timeout":
+                        body = self._failclosed_end_to_end(function_name, failure=requests.Timeout("check timed out"))
+                    else:
+                        body = self._failclosed_end_to_end(function_name, value=None)
+                    sb = body["meta"]["soc_bioclip"]
+                    self.assertEqual(sb["outcome"], "kept", sb)
+                    self.assertEqual(sb["reason"], "blocked_range_check", sb)
+                    self.assertFalse(sb["changed"])
+                    self.assertTrue(sb.get("blocked_checks"), sb)
+                    self.assertEqual(sb.get("blocked_target"), "Halichoeres dispilus")
+                    self.assertEqual(body["candidates"][0]["scientific_name"], "Thalassoma lucasanum")
+                    self.assertEqual(sb["after_species"], sb["before_species"])
+                    self.assertEqual(body["certainty"], "likely")
+
+    def test_soc_bioclip_failclosed_missing_data_each_check(self):
+        import time
+        cases = [
+            ("range missing count", {}, {"count_research_records": None}),
+            ("range negative count", {}, {"count_research_records": -1}),
+            ("range invalid count", {}, {"count_research_records": "unknown"}),
+            ("range missing location", {"lat": None, "lng": None}, {}),
+            ("range timeout before lookup", {"request_started": time.monotonic() - 100000}, {}),
+            ("poor photo missing count", {"photo_quality": "poor"}, {"count_research_records": None}),
+            ("discovery disabled", {"discover": False}, {}),
+            ("off-list missing species list", {"species": []}, {}),
+            ("inland missing habitat", {}, {"_worms_habitat": None}),
+            ("inland missing taxon", {}, {"fetch_inat_taxon": None}),
+            ("inland partial taxon", {}, {"fetch_inat_taxon": {"name": "Halichoeres dispilus", "iconic_taxon_name": "Actinopterygii"}}),
+            ("not-in-region missing decision", {}, {"evaluate_not_in_region": None}),
+        ]
+        for label, overrides, patches in cases:
+            with self.subTest(label=label):
+                blocked, _ = self._failclosed_check(overrides, patches)
+                self.assertTrue(blocked, label)
+        winner = {"scientific_name": "Halichoeres dispilus", "common_name": "Chameleon wrasse", "confidence": "medium"}
+        blocked, _ = self._failclosed_check(winner=winner)
+        self.assertIn("off_list_no_data:target_flag", blocked)
+        self.assertTrue(self._failclosed_check(winner={})[0])
+        for overrides in ({}, ):
+            blocked, _ = self._failclosed_check(overrides, {"count_research_records": 0}, winner={
+                "scientific_name": "Halichoeres dispilus", "confidence": "medium", "off_list": True})
+            self.assertTrue(blocked)
+
+    def test_soc_bioclip_failclosed_swallowed_lookup_timeouts(self):
+        import requests
+        fs = finfindr_server
+        marine = [{"scientificname": "Halichoeres dispilus", "isMarine": 1, "isFreshwater": 0,
+                   "isBrackish": 1, "isTerrestrial": 0}]
+        freshwater = [{"scientificname": "Halichoeres dispilus", "isMarine": 0, "isFreshwater": 0,
+                       "isBrackish": 1, "isTerrestrial": 0}]
+
+        def run(mode, failing_url):
+            def http(url, params, headers, timeout):
+                if failing_url and failing_url in url:
+                    if mode == "timeout":
+                        raise requests.Timeout("lookup timed out")
+                    if mode == "null":
+                        return None
+                    raise requests.ConnectionError("lookup failed")
+                class Response:
+                    status_code = 429 if mode == "429" and failing_url and failing_url in url else 200
+                    headers = {}
+                    def raise_for_status(self):
+                        pass
+                    def json(self):
+                        if "marinespecies.org" in url:
+                            return freshwater if "taxa" in (failing_url or "") else marine
+                        if "/taxa" in url:
+                            return {"results": [{"id": 1, "rank": "species", "name": "Halichoeres dispilus",
+                                                 "iconic_taxon_name": "Actinopterygii",
+                                                 "ancestors": [{"name": "Actinopterygii"}, {"name": "Labridae"}]}]}
+                        return {"total_results": 5}
+                return Response()
+
+            import time
+            from contextlib import ExitStack
+            winner = {"scientific_name": "Halichoeres dispilus", "common_name": "Chameleon wrasse",
+                      "confidence": "medium", "off_list": False}
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(fs, "_inat_cache_get", return_value=None))
+                stack.enter_context(patch.object(fs, "_inat_cache_put", return_value=None))
+                stack.enter_context(patch.object(fs, "_inat_wait", return_value=None))
+                stack.enter_context(patch.object(fs, "nature_data_enabled", return_value=True))
+                stack.enter_context(patch.object(fs, "_http_get_bounded", side_effect=http))
+                return fs.soc_bioclip_target_range_check(
+                    winner, [dict(winner)], "likely",
+                    discover=True, photo_quality="good", lat=24.2, lng=-110.3,
+                    request_started=time.monotonic(), ff28_p2_fired=False, exclude_observation=None,
+                    species=[{"scientific": "Thalassoma lucasanum", "common": "Cortez rainbow wrasse"}],
+                    strong_id=False, verification=None, verify_used=False, no_match=False,
+                    debug=True, fields={"not_in_region": "1"}, nature_off=False,
+                    region={"id": "sea-of-cortez", "label": "Sea of Cortez"}, location_fallback=False)
+        self.assertEqual(run("ok", None)[0], [])
+        for url, reason in (
+            ("/observations", "range_lookup_unavailable"),
+            ("marinespecies.org", "habitat_lookup_unavailable"),
+            ("/taxa", "habitat_lookup_unavailable"),
+        ):
+            for mode in ("timeout", "null", "connection"):
+                with self.subTest(url=url, mode=mode):
+                    blocked, _ = run(mode, url)
+                    self.assertIn(reason, blocked)
