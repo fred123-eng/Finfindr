@@ -6977,6 +6977,144 @@ def _worms_is_marine(scientific):
     return None
 
 
+def apply_discovery_range_checks(
+    *,
+    discover,
+    focus,
+    photo_quality,
+    lat,
+    lng,
+    request_started,
+    ff28_p2_fired,
+    exclude_observation,
+    species,
+    shown,
+    strong_id,
+    verification,
+    certainty,
+    discovery,
+    notable_note,
+    evidence,
+    record_count,
+    discovery_checked,
+    off_list_proposed,
+    rule,
+):
+    """Apply the discovery / off-list range checks to the current top answer.
+
+    This is the existing discovery branch, moved here so the BioCLIP switch
+    can run the same checks against a switch target. Mutates shown off-list
+    flags the same way the inline branch did.
+    """
+    attempted = bool(
+    discover and focus and photo_quality == "good" and lat is not None and lng is not None
+    and _time_left(request_started) >= 3 and not ff28_p2_fired
+    )
+    if attempted:
+        record_count = count_research_records(
+            focus, lat, lng, rule["radius_km"], not_id=exclude_observation or None
+        )
+        discovery_checked = record_count is not None
+        evidence.append(f"range_rule={rule['text']}")
+        if record_count is not None:
+            evidence.append(f"records_in_radius={record_count}")
+        unrecorded = record_count is not None and record_count <= rule["max_records"]
+        off_list_focus = False
+        if focus and record_count is not None:
+            listed_names = {(item.get("scientific") or "").lower() for item in species}
+            listed_here = focus.lower() in listed_names
+            for item in shown:
+                name = (item.get("scientific_name") or "").lower()
+                if name in listed_names and name != focus.lower():
+                    item["off_list"] = False
+                if name != focus.lower():
+                    continue
+                if record_count > rule["max_records"] or (listed_here and record_count > 0):
+                    item["off_list"] = False
+                elif (
+                    record_count <= rule["max_records"]
+                    and not listed_here
+                    and ((item.get("confidence") or "medium") in ("low", "medium") or item.get("off_list"))
+                ):
+                    if not item.get("off_list"):
+                        off_list_proposed += 1
+                    item["off_list"] = True
+        off_list_focus = bool(shown and shown[0].get("off_list"))
+        range_ready = strong_id or off_list_focus
+        range_evidence = external_range_evidence(focus, lat, lng, rule["radius_km"]) if unrecorded and range_ready else {"state": "", "source": ""}
+        range_status = range_evidence.get("state") or ""
+        if range_status:
+            evidence.append(f"external_range={range_status}")
+            if range_evidence.get("source"):
+                evidence.append(f"external_range_source={range_evidence['source']}")
+        if unrecorded and range_ready and range_status == "absent":
+            if _time_left(request_started) >= 2:
+                nearest = nearest_research_records(focus, lat, lng)
+            else:
+                nearest = []
+            traits = [item.get("trait") for item in shown if item.get("trait")]
+            if verification and verification.get("trait"):
+                traits = [verification["trait"]] + [trait for trait in traits if trait != verification["trait"]]
+            discovery = {
+                "type": "possible_range_extension",
+                "scientific_name": focus,
+                "common_name": shown[0].get("common_name") or "",
+                "records_in_region": record_count,
+                "radius_km": rule["radius_km"],
+                "nearest_records": nearest,
+                "nearest_known_record_km": nearest[0]["distance_km"] if nearest else None,
+                "nearest_known_record_source": "iNaturalist" if nearest else "",
+                "traits": [trait for trait in traits if trait][:3],
+                "rule": rule,
+                "external_range": range_status or "unknown",
+                "external_range_source": range_evidence.get("source") or "",
+            }
+            evidence.append("verification_agreed" if strong_id else "off_list_range_unverified")
+            if not strong_id and certainty == "confident":
+                certainty = "likely"
+        elif off_list_focus:
+            discovery = {
+                "type": "off_list",
+                "scientific_name": focus,
+                "common_name": shown[0].get("common_name") or "",
+                "records_in_region": record_count,
+                "radius_km": rule["radius_km"],
+                "nearest_records": [],
+                "traits": [item.get("trait") for item in shown if item.get("trait")][:3],
+                "rule": rule,
+                "external_range": range_status or "unknown",
+                "external_range_source": range_evidence.get("source") or "",
+                "note": "This species is not on the regional list.",
+            }
+            evidence.append("off_list_kept")
+        elif unrecorded and strong_id and range_status == "unknown":
+            certainty = "unsure"
+            notable_note = (
+                f"{shown[0].get('common_name') or focus} has {record_count} research-grade "
+                f"iNaturalist records within {rule['radius_km']} km, but outside range evidence "
+                "could not be checked. This is not flagged as a range extension."
+            )
+            evidence.append("range_evidence_unavailable")
+        elif unrecorded and not strong_id and not off_list_focus:
+            notable_note = (
+                f"{shown[0].get('common_name') or focus} has {record_count} research-grade "
+                f"iNaturalist records within {rule['radius_km']} km. That would be notable if the identification is confirmed, "
+                "but this photo is not strong enough to flag a range extension."
+            )
+            evidence.append("notable_if_confirmed")
+    return {
+        "attempted": attempted,
+        "shown": shown,
+        "certainty": certainty,
+        "discovery": discovery,
+        "notable_note": notable_note,
+        "evidence": evidence,
+        "record_count": record_count,
+        "discovery_checked": discovery_checked,
+        "off_list_proposed": off_list_proposed,
+    }
+
+
 def species_on_list(scientific, species):
     wanted = (scientific or "").strip().lower()
     if not wanted:
@@ -8931,6 +9069,157 @@ def soc_bioclip_enabled():
     return flag in ("1", "true", "on", "yes")
 
 
+
+
+def _soc_bioclip_certainty_rank(value):
+    return {"unsure": 0, "no_match": 0, "likely": 1, "confident": 2}.get((value or "").strip().lower(), 0)
+
+
+def soc_bioclip_target_range_check(
+    winner,
+    shown,
+    certainty,
+    *,
+    discover,
+    photo_quality,
+    lat,
+    lng,
+    request_started,
+    ff28_p2_fired,
+    exclude_observation,
+    species,
+    strong_id,
+    verification,
+    verify_used,
+    no_match,
+    debug,
+    fields,
+    nature_off,
+    region,
+    location_fallback,
+):
+    """Run the existing top-answer range checks against a BioCLIP switch target.
+
+    Returns (blocked_checks, snapshot). blocked_checks is empty only when the
+    target would be a clean named answer: not off-list, not inland/freshwater,
+    not not-in-region, no discovery or notable note, and no lower certainty.
+    """
+    import copy
+
+    trial = _promote_soc_bioclip_candidate(copy.deepcopy(list(shown or [])), copy.deepcopy(winner))
+    focus = (trial[0].get("scientific_name") or "") if trial else ""
+    rule = range_rule()
+    evidence = []
+    discovery = None
+    notable_note = ""
+    record_count = None
+    discovery_checked = False
+    off_list_proposed = 0
+    target_strong = bool(
+        strong_id
+        and verification
+        and (verification.get("scientific_name") or "").lower() == focus.lower()
+    )
+    try:
+        disc = apply_discovery_range_checks(
+            discover=discover,
+            focus=focus,
+            photo_quality=photo_quality,
+            lat=lat,
+            lng=lng,
+            request_started=request_started,
+            ff28_p2_fired=ff28_p2_fired,
+            exclude_observation=exclude_observation,
+            species=species,
+            shown=trial,
+            strong_id=target_strong,
+            verification=verification,
+            certainty=certainty,
+            discovery=discovery,
+            notable_note=notable_note,
+            evidence=evidence,
+            record_count=record_count,
+            discovery_checked=discovery_checked,
+            off_list_proposed=off_list_proposed,
+            rule=rule,
+        )
+    except Exception as exc:
+        return ["range_check_error:" + type(exc).__name__], {}
+    trial = disc["shown"]
+    cert = disc["certainty"]
+    discovery = disc["discovery"]
+    notable_note = disc["notable_note"] or ""
+    evidence = disc["evidence"]
+    record_count = disc["record_count"]
+
+    inland = bool(
+        not_in_region_enabled(debug, fields.get("not_in_region"))
+        and not nature_off
+        and not no_match
+        and focus
+        and not species_on_list(focus, species)
+        and taxon_is_freshwater_or_inland(focus)
+    )
+    focus_off_list = bool(trial and trial[0].get("off_list"))
+    if focus_off_list and not (discovery and discovery.get("type") == "possible_range_extension"):
+        if not inland:
+            cert = "unsure"
+    if not (verify_used and passing_verification(verification)):
+        if (
+            discovery
+            and discovery.get("type") == "possible_range_extension"
+            and "off_list_range_unverified" not in evidence
+        ):
+            discovery = None
+    not_in_region = None
+    decision = None
+    if not_in_region_enabled(debug, fields.get("not_in_region")) and not nature_off:
+        decision, not_in_region = evaluate_not_in_region(
+            focus=focus,
+            common=(trial[0].get("common_name") or "") if trial else "",
+            species=species,
+            no_match=no_match,
+            region=region,
+            lat=lat,
+            lng=lng,
+            location_fallback=location_fallback,
+            certainty=cert,
+            record_count=record_count,
+        )
+        if not_in_region and discovery and discovery.get("type") in ("possible_range_extension", "off_list"):
+            discovery = None
+
+    blocked = []
+    if disc["attempted"] and record_count is None:
+        blocked.append("discovery_not_checked")
+    if focus_off_list:
+        blocked.append("off_list")
+    if inland:
+        blocked.append("inland_off_list")
+    if not_in_region:
+        blocked.append("not_in_region")
+    if discovery:
+        blocked.append("discovery:" + str(discovery.get("type") or "unknown"))
+    if notable_note:
+        blocked.append("notable_note")
+    if _soc_bioclip_certainty_rank(cert) < _soc_bioclip_certainty_rank(certainty):
+        blocked.append("certainty_lowered")
+    snapshot = {
+        "shown": trial,
+        "certainty": cert,
+        "discovery": discovery,
+        "notable_note": notable_note,
+        "not_in_region": not_in_region,
+        "not_in_region_decision": decision,
+        "inland_off_list": inland,
+        "evidence": evidence,
+        "record_count": record_count,
+        "discovery_checked": disc["discovery_checked"],
+        "focus_off_list": focus_off_list,
+    }
+    return blocked, snapshot
+
+
 def _promote_soc_bioclip_candidate(shown, winner):
     """Move or insert the winning candidate to index 0 of shown without raising certainty."""
     winner_norm = soc_bioclip.normalize_species_name(winner.get("scientific_name") or "")
@@ -10457,101 +10746,37 @@ def _identify_with_nature(
         }
         certainty = "unsure"
         evidence.append("no_species_match")
-    elif (
-        discover and focus and photo_quality == "good" and lat is not None and lng is not None
-        and _time_left(request_started) >= 3 and not ff28_p2_fired
-    ):
-        record_count = count_research_records(
-            focus, lat, lng, rule["radius_km"], not_id=exclude_observation or None
+    elif True:
+        _disc = apply_discovery_range_checks(
+            discover=discover,
+            focus=focus,
+            photo_quality=photo_quality,
+            lat=lat,
+            lng=lng,
+            request_started=request_started,
+            ff28_p2_fired=ff28_p2_fired,
+            exclude_observation=exclude_observation,
+            species=species,
+            shown=shown,
+            strong_id=strong_id,
+            verification=verification,
+            certainty=certainty,
+            discovery=discovery,
+            notable_note=notable_note,
+            evidence=evidence,
+            record_count=record_count,
+            discovery_checked=discovery_checked,
+            off_list_proposed=off_list_proposed,
+            rule=rule,
         )
-        discovery_checked = record_count is not None
-        evidence.append(f"range_rule={rule['text']}")
-        if record_count is not None:
-            evidence.append(f"records_in_radius={record_count}")
-        unrecorded = record_count is not None and record_count <= rule["max_records"]
-        off_list_focus = False
-        if focus and record_count is not None:
-            listed_names = {(item.get("scientific") or "").lower() for item in species}
-            listed_here = focus.lower() in listed_names
-            for item in shown:
-                name = (item.get("scientific_name") or "").lower()
-                if name in listed_names and name != focus.lower():
-                    item["off_list"] = False
-                if name != focus.lower():
-                    continue
-                if record_count > rule["max_records"] or (listed_here and record_count > 0):
-                    item["off_list"] = False
-                elif (
-                    record_count <= rule["max_records"]
-                    and not listed_here
-                    and ((item.get("confidence") or "medium") in ("low", "medium") or item.get("off_list"))
-                ):
-                    if not item.get("off_list"):
-                        off_list_proposed += 1
-                    item["off_list"] = True
-        off_list_focus = bool(shown and shown[0].get("off_list"))
-        range_ready = strong_id or off_list_focus
-        range_evidence = external_range_evidence(focus, lat, lng, rule["radius_km"]) if unrecorded and range_ready else {"state": "", "source": ""}
-        range_status = range_evidence.get("state") or ""
-        if range_status:
-            evidence.append(f"external_range={range_status}")
-            if range_evidence.get("source"):
-                evidence.append(f"external_range_source={range_evidence['source']}")
-        if unrecorded and range_ready and range_status == "absent":
-            if _time_left(request_started) >= 2:
-                nearest = nearest_research_records(focus, lat, lng)
-            else:
-                nearest = []
-            traits = [item.get("trait") for item in shown if item.get("trait")]
-            if verification and verification.get("trait"):
-                traits = [verification["trait"]] + [trait for trait in traits if trait != verification["trait"]]
-            discovery = {
-                "type": "possible_range_extension",
-                "scientific_name": focus,
-                "common_name": shown[0].get("common_name") or "",
-                "records_in_region": record_count,
-                "radius_km": rule["radius_km"],
-                "nearest_records": nearest,
-                "nearest_known_record_km": nearest[0]["distance_km"] if nearest else None,
-                "nearest_known_record_source": "iNaturalist" if nearest else "",
-                "traits": [trait for trait in traits if trait][:3],
-                "rule": rule,
-                "external_range": range_status or "unknown",
-                "external_range_source": range_evidence.get("source") or "",
-            }
-            evidence.append("verification_agreed" if strong_id else "off_list_range_unverified")
-            if not strong_id and certainty == "confident":
-                certainty = "likely"
-        elif off_list_focus:
-            discovery = {
-                "type": "off_list",
-                "scientific_name": focus,
-                "common_name": shown[0].get("common_name") or "",
-                "records_in_region": record_count,
-                "radius_km": rule["radius_km"],
-                "nearest_records": [],
-                "traits": [item.get("trait") for item in shown if item.get("trait")][:3],
-                "rule": rule,
-                "external_range": range_status or "unknown",
-                "external_range_source": range_evidence.get("source") or "",
-                "note": "This species is not on the regional list.",
-            }
-            evidence.append("off_list_kept")
-        elif unrecorded and strong_id and range_status == "unknown":
-            certainty = "unsure"
-            notable_note = (
-                f"{shown[0].get('common_name') or focus} has {record_count} research-grade "
-                f"iNaturalist records within {rule['radius_km']} km, but outside range evidence "
-                "could not be checked. This is not flagged as a range extension."
-            )
-            evidence.append("range_evidence_unavailable")
-        elif unrecorded and not strong_id and not off_list_focus:
-            notable_note = (
-                f"{shown[0].get('common_name') or focus} has {record_count} research-grade "
-                f"iNaturalist records within {rule['radius_km']} km. That would be notable if the identification is confirmed, "
-                "but this photo is not strong enough to flag a range extension."
-            )
-            evidence.append("notable_if_confirmed")
+        shown = _disc["shown"]
+        certainty = _disc["certainty"]
+        discovery = _disc["discovery"]
+        notable_note = _disc["notable_note"]
+        evidence = _disc["evidence"]
+        record_count = _disc["record_count"]
+        discovery_checked = _disc["discovery_checked"]
+        off_list_proposed = _disc["off_list_proposed"]
     # Any photo that already passed the usable gate can get the note,
     # including a poor-quality but identifiable frame. Unusable photos
     # return before this point.
@@ -10761,6 +10986,38 @@ def _identify_with_nature(
             leading_before_verify=leading_before_verify,
         )
         if sb_winner is not None and sb_meta.get("changed") and certainty != "unsure":
+            blocked, target_range = soc_bioclip_target_range_check(
+                sb_winner,
+                shown,
+                certainty,
+                discover=discover,
+                photo_quality=photo_quality,
+                lat=lat,
+                lng=lng,
+                request_started=request_started,
+                ff28_p2_fired=ff28_p2_fired,
+                exclude_observation=exclude_observation,
+                species=species,
+                strong_id=strong_id,
+                verification=verification,
+                verify_used=verify_used,
+                no_match=bool(no_match),
+                debug=debug,
+                fields=fields,
+                nature_off=nature_off,
+                region=region,
+                location_fallback=location_fallback,
+            )
+            if blocked:
+                sb_meta["outcome"] = "kept"
+                sb_meta["reason"] = "blocked_range_check"
+                sb_meta["changed"] = False
+                sb_meta["after_species"] = sb_meta.get("before_species") or ""
+                sb_meta["after_certainty"] = sb_meta.get("before_certainty") or certainty
+                sb_meta["blocked_checks"] = list(blocked)
+                sb_meta["blocked_target"] = (sb_winner.get("scientific_name") or "")
+                sb_winner = None
+        if sb_winner is not None and sb_meta.get("changed") and certainty != "unsure":
             shown = _promote_soc_bioclip_candidate(shown, sb_winner)
             if shown and text:
                 text = _set_field(text, "Scientific name", shown[0].get("scientific_name") or "")
@@ -10771,10 +11028,44 @@ def _identify_with_nature(
                     meta["answer_final"],
                     name=shown[0].get("scientific_name") or "",
                 )
-            # Clear stale discovery/range annotations computed for the previous species.
-            discovery = None
-            notable_note = ""
-            not_in_region = None
+            # The target passed the same range checks cleanly. Keep those clean
+            # annotations, and record the target's own range metadata.
+            discovery = target_range.get("discovery")
+            notable_note = target_range.get("notable_note") or ""
+            not_in_region = target_range.get("not_in_region")
+            if shown:
+                shown[0]["off_list"] = bool(target_range.get("focus_off_list"))
+            if "not_in_region_decision" in meta or target_range.get("not_in_region_decision") is not None:
+                meta["not_in_region_decision"] = target_range.get("not_in_region_decision")
+            if "inland_off_list" in meta:
+                meta["inland_off_list"] = bool(target_range.get("inland_off_list"))
+            meta["off_list_kept"] = sum(1 for item in shown if item.get("off_list"))
+            if "discovery_checked" in meta:
+                meta["discovery_checked"] = bool(target_range.get("discovery_checked"))
+            range_prefixes = (
+                "range_rule=", "records_in_radius=", "external_range=", "external_range_source=",
+            )
+            range_tokens = {
+                "verification_agreed", "off_list_range_unverified", "off_list_kept",
+                "range_evidence_unavailable", "notable_if_confirmed",
+                "discovery_blocked_without_verification", "not_in_region",
+            }
+            kept_evidence = []
+            for item in evidence:
+                text_item = str(item)
+                if text_item in range_tokens or text_item.startswith(range_prefixes):
+                    continue
+                kept_evidence.append(item)
+            evidence = kept_evidence + list(target_range.get("evidence") or [])
+            if not_in_region:
+                evidence.append("not_in_region")
+            meta["evidence"] = evidence
+            if isinstance(meta.get("answer_final"), dict):
+                meta["answer_final"] = dict(
+                    meta["answer_final"],
+                    name=shown[0].get("scientific_name") or "",
+                    certainty=certainty,
+                )
         meta["soc_bioclip"] = sb_meta
     ref_verify_v2_set_stage("base_processing")
     if ref_verify_any_enabled():

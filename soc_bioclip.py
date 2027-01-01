@@ -339,6 +339,42 @@ def _delete_downloaded_checkpoint():
         shutil.rmtree(d, ignore_errors=True)
 
 
+SOC_BIOCLIP_FP32_SHA256 = "9317855c1e147545f83bf044bba97038677c46129f05652e9435c8ec2553ed25"
+SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S = 180
+
+
+def _fp32_file_sha256(path):
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download_with_time_limit(download, timeout_s, **kwargs):
+    """Run one weights download with a time limit. Raises TimeoutError if it hangs."""
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box["value"] = download(**kwargs)
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        raise TimeoutError("BioCLIP weights download exceeded %s seconds" % timeout_s)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def prepare_weights():
     """Make sure image-only fp32 weights and the config exist locally (first load only).
 
@@ -351,8 +387,14 @@ def prepare_weights():
     c_path = config_path()
     info = {"weights_source": "cached", "download_ms": 0, "extract_ms": 0, "full_checkpoint_deleted": False}
     if os.path.isfile(w_path) and os.path.isfile(c_path) and os.path.getsize(w_path) > 0:
-        _delete_downloaded_checkpoint()  # clean up a leftover full checkpoint, if any
-        return info
+        if _fp32_file_sha256(w_path) == SOC_BIOCLIP_FP32_SHA256:
+            _delete_downloaded_checkpoint()  # clean up a leftover full checkpoint, if any
+            return info
+        # Cached file does not match the known fp32 vision weights. Do not reuse it.
+        try:
+            os.remove(w_path)
+        except OSError:
+            pass
     explicit = bool((os.environ.get("FINFINDR_SOC_BIOCLIP_WEIGHTS") or "").strip())
     if explicit:
         raise FileNotFoundError("FINFINDR_SOC_BIOCLIP_WEIGHTS is set but the weights file is missing")
@@ -363,19 +405,35 @@ def prepare_weights():
 
     dl = download_dir()
     os.makedirs(dl, exist_ok=True)
-    cfg_src = hf_hub_download(repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_config.json", cache_dir=dl)
-    full_src = hf_hub_download(repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_model.safetensors", cache_dir=dl)
-    info["download_ms"] = int(round((time.monotonic() - t0) * 1000))
+    try:
+        cfg_src = _download_with_time_limit(
+            hf_hub_download, SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S,
+            repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_config.json", cache_dir=dl,
+        )
+        full_src = _download_with_time_limit(
+            hf_hub_download, SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S,
+            repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_model.safetensors", cache_dir=dl,
+        )
+        info["download_ms"] = int(round((time.monotonic() - t0) * 1000))
 
-    t1 = time.monotonic()
-    import shutil
+        t1 = time.monotonic()
+        import shutil
 
-    cfg_tmp = c_path + ".tmp"
-    shutil.copyfile(cfg_src, cfg_tmp)
-    os.replace(cfg_tmp, c_path)
-    extract_vision_fp32_streaming(os.path.realpath(full_src), w_path)
-    info["extract_ms"] = int(round((time.monotonic() - t1) * 1000))
-    info["weights_source"] = "downloaded_and_extracted"
+        cfg_tmp = c_path + ".tmp"
+        shutil.copyfile(cfg_src, cfg_tmp)
+        os.replace(cfg_tmp, c_path)
+        extract_vision_fp32_streaming(os.path.realpath(full_src), w_path)
+        if _fp32_file_sha256(w_path) != SOC_BIOCLIP_FP32_SHA256:
+            try:
+                os.remove(w_path)
+            except OSError:
+                pass
+            raise ValueError("extracted fp32 weights failed sha256 check")
+        info["extract_ms"] = int(round((time.monotonic() - t1) * 1000))
+        info["weights_source"] = "downloaded_and_extracted"
+    except Exception:
+        _delete_downloaded_checkpoint()
+        raise
     _delete_downloaded_checkpoint()
     info["full_checkpoint_deleted"] = not os.path.isdir(dl)
     return info
