@@ -10578,7 +10578,7 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(sb["reason"], "unsure_untouched")
         self.assertFalse(sb["changed"])
 
-    def test_soc_bioclip_margin_boundary_exact_0_04_and_below(self):
+    def test_soc_bioclip_margin_boundary_exact_0_05_and_below(self):
         import soc_bioclip
         table = self._mock_table({
             "thalassoma lucasanum": [1.0, 0.0, 0.0],
@@ -10606,11 +10606,24 @@ class SocBioclipTests(Ff47GoldenBase):
         # Candidate-restricted: "unrelated species" (score 0.9999) was NOT in Grok's candidates!
         self.assertNotIn("unrelated species", meta["scores"])
 
-        # Margin = 0.0400 (== 0.04): must SWITCH
+        # Margin = 0.0400 (< 0.05): must KEEP
         winner, meta = soc_bioclip.run_name_fix(
             b"jpg", "sea-of-cortez", shown, "likely",
             model_candidates=mc,
             encoder=self._mock_encoder([0.5000, 0.5400, 0.9999]),
+            centroid_table=table,
+        )
+        self.assertIsNone(winner)
+        self.assertEqual(meta["outcome"], "kept")
+        self.assertEqual(meta["reason"], "below_margin")
+        self.assertFalse(meta["changed"])
+        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
+
+        # Margin = 0.0500 (== 0.05): must SWITCH
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.5000, 0.5500, 0.9999]),
             centroid_table=table,
         )
         self.assertIsNotNone(winner)
@@ -10622,7 +10635,7 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(meta["after_species"], "Halichoeres dispilus")
         self.assertEqual(meta["before_certainty"], "likely")
         self.assertEqual(meta["after_certainty"], "likely")
-        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
+        self.assertAlmostEqual(meta["margin"], 0.05, places=6)
 
     def test_soc_bioclip_switches_end_to_end_and_clears_stale_discovery(self):
         os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
@@ -10906,10 +10919,10 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(table["species_count"], 1283)
         self.assertEqual(tuple(table["centroids"].shape), (1283, 768))
 
-    def test_soc_bioclip_variant_a_margin_0_04_boundary(self):
-        """Variant A: a switch needs margin >= 0.04. 0.03 still keeps Grok's name."""
+    def test_soc_bioclip_variant_c_margin_0_05_boundary(self):
+        """Variant C: a switch needs margin >= 0.05. 0.03 and 0.04 still keep Grok's name."""
         import soc_bioclip
-        self.assertEqual(soc_bioclip.SOC_BIOCLIP_MARGIN, 0.04)
+        self.assertEqual(soc_bioclip.SOC_BIOCLIP_MARGIN, 0.05)
         table = self._mock_table({
             "thalassoma lucasanum": [1.0, 0.0, 0.0],
             "halichoeres dispilus": [0.0, 1.0, 0.0],
@@ -10929,7 +10942,7 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertIsNone(winner)
         self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("kept", "below_margin", False))
         self.assertAlmostEqual(meta["margin"], 0.03, places=6)
-        self.assertEqual(meta["margin_threshold"], 0.04)
+        self.assertEqual(meta["margin_threshold"], 0.05)
 
         winner, meta = soc_bioclip.run_name_fix(
             b"jpg", "sea-of-cortez", shown, "likely",
@@ -10946,10 +10959,56 @@ class SocBioclipTests(Ff47GoldenBase):
             encoder=self._mock_encoder([0.5000, 0.5400, 0.0]),
             centroid_table=table,
         )
+        self.assertIsNone(winner)
+        self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("kept", "below_margin", False))
+        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.5000, 0.5500, 0.0]),
+            centroid_table=table,
+        )
         self.assertIsNotNone(winner)
         self.assertEqual(winner["scientific_name"], "Halichoeres dispilus")
         self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("switched", "margin_met", True))
-        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
+        self.assertAlmostEqual(meta["margin"], 0.05, places=6)
+
+    def test_soc_bioclip_variant_c_on13_margin_0_044685_kept_and_0_05_switches(self):
+        """ON 13 margin 0.044685 stays kept; margin 0.05 switches."""
+        import soc_bioclip
+        self.assertEqual(soc_bioclip.SOC_BIOCLIP_MARGIN, 0.05)
+        table = self._mock_table({
+            "thalassoma lucasanum": [1.0, 0.0, 0.0],
+            "halichoeres dispilus": [0.0, 1.0, 0.0],
+        })
+        shown = [
+            {"scientific_name": "Thalassoma lucasanum", "common_name": "Cortez rainbow wrasse", "confidence": "medium"},
+            {"scientific_name": "Halichoeres dispilus", "common_name": "Chameleon wrasse", "confidence": "medium"},
+        ]
+        mc = {"grok-4.7": {"candidates": list(shown)}}
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.500000, 0.544685, 0.0]),
+            centroid_table=table,
+        )
+        self.assertIsNone(winner)
+        self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("kept", "below_margin", False))
+        self.assertAlmostEqual(meta["margin"], 0.044685, places=6)
+        self.assertEqual(meta["margin_threshold"], 0.05)
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.500000, 0.550000, 0.0]),
+            centroid_table=table,
+        )
+        self.assertIsNotNone(winner)
+        self.assertEqual(winner["scientific_name"], "Halichoeres dispilus")
+        self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("switched", "margin_met", True))
+        self.assertAlmostEqual(meta["margin"], 0.05, places=6)
 
     def test_soc_bioclip_variant_a_high_untouched(self):
         os.environ["FINFINDR_SOC_BIOCLIP"] = "1"

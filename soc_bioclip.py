@@ -28,7 +28,7 @@ import threading
 import time
 
 SOC_BIOCLIP_FLAG = "FINFINDR_SOC_BIOCLIP"
-SOC_BIOCLIP_MARGIN = 0.04
+SOC_BIOCLIP_MARGIN = 0.05
 SOC_BIOCLIP_MODEL_ID = "imageomics/bioclip-2"
 SOC_BIOCLIP_REGION = "sea-of-cortez"
 SOC_BIOCLIP_SYNONYMS = {
