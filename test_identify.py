@@ -10562,7 +10562,7 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(sb["reason"], "unsure_untouched")
         self.assertFalse(sb["changed"])
 
-    def test_soc_bioclip_margin_boundary_exact_0_03_and_below(self):
+    def test_soc_bioclip_margin_boundary_exact_0_04_and_below(self):
         import soc_bioclip
         table = self._mock_table({
             "thalassoma lucasanum": [1.0, 0.0, 0.0],
@@ -10575,26 +10575,26 @@ class SocBioclipTests(Ff47GoldenBase):
         ]
         mc = {"grok-4.7": {"candidates": list(shown)}}
 
-        # Margin = 0.0299 (< 0.03): must KEEP
+        # Margin = 0.0399 (< 0.04): must KEEP
         winner, meta = soc_bioclip.run_name_fix(
             b"jpg", "sea-of-cortez", shown, "likely",
             model_candidates=mc,
-            encoder=self._mock_encoder([0.5000, 0.5299, 0.9999]),
+            encoder=self._mock_encoder([0.5000, 0.5399, 0.9999]),
             centroid_table=table,
         )
         self.assertIsNone(winner)
         self.assertEqual(meta["outcome"], "kept")
         self.assertEqual(meta["reason"], "below_margin")
         self.assertFalse(meta["changed"])
-        self.assertAlmostEqual(meta["margin"], 0.0299, places=4)
+        self.assertAlmostEqual(meta["margin"], 0.0399, places=4)
         # Candidate-restricted: "unrelated species" (score 0.9999) was NOT in Grok's candidates!
         self.assertNotIn("unrelated species", meta["scores"])
 
-        # Margin = 0.0300 (== 0.03): must SWITCH
+        # Margin = 0.0400 (== 0.04): must SWITCH
         winner, meta = soc_bioclip.run_name_fix(
             b"jpg", "sea-of-cortez", shown, "likely",
             model_candidates=mc,
-            encoder=self._mock_encoder([0.5000, 0.5300, 0.9999]),
+            encoder=self._mock_encoder([0.5000, 0.5400, 0.9999]),
             centroid_table=table,
         )
         self.assertIsNotNone(winner)
@@ -10606,7 +10606,7 @@ class SocBioclipTests(Ff47GoldenBase):
         self.assertEqual(meta["after_species"], "Halichoeres dispilus")
         self.assertEqual(meta["before_certainty"], "likely")
         self.assertEqual(meta["after_certainty"], "likely")
-        self.assertAlmostEqual(meta["margin"], 0.03, places=6)
+        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
 
     def test_soc_bioclip_switches_end_to_end_and_clears_stale_discovery(self):
         os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
@@ -10880,3 +10880,127 @@ class SocBioclipTests(Ff47GoldenBase):
         table = soc_bioclip.load_centroids()
         self.assertEqual(table["species_count"], 1283)
         self.assertEqual(tuple(table["centroids"].shape), (1283, 768))
+
+    def test_soc_bioclip_variant_a_margin_0_04_boundary(self):
+        """Variant A: a switch needs margin >= 0.04. 0.03 still keeps Grok's name."""
+        import soc_bioclip
+        self.assertEqual(soc_bioclip.SOC_BIOCLIP_MARGIN, 0.04)
+        table = self._mock_table({
+            "thalassoma lucasanum": [1.0, 0.0, 0.0],
+            "halichoeres dispilus": [0.0, 1.0, 0.0],
+        })
+        shown = [
+            {"scientific_name": "Thalassoma lucasanum", "common_name": "Cortez rainbow wrasse", "confidence": "medium"},
+            {"scientific_name": "Halichoeres dispilus", "common_name": "Chameleon wrasse", "confidence": "medium"},
+        ]
+        mc = {"grok-4.7": {"candidates": list(shown)}}
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.5000, 0.5300, 0.0]),
+            centroid_table=table,
+        )
+        self.assertIsNone(winner)
+        self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("kept", "below_margin", False))
+        self.assertAlmostEqual(meta["margin"], 0.03, places=6)
+        self.assertEqual(meta["margin_threshold"], 0.04)
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.5000, 0.5399, 0.0]),
+            centroid_table=table,
+        )
+        self.assertIsNone(winner)
+        self.assertEqual(meta["reason"], "below_margin")
+
+        winner, meta = soc_bioclip.run_name_fix(
+            b"jpg", "sea-of-cortez", shown, "likely",
+            model_candidates=mc,
+            encoder=self._mock_encoder([0.5000, 0.5400, 0.0]),
+            centroid_table=table,
+        )
+        self.assertIsNotNone(winner)
+        self.assertEqual(winner["scientific_name"], "Halichoeres dispilus")
+        self.assertEqual((meta["outcome"], meta["reason"], meta["changed"]), ("switched", "margin_met", True))
+        self.assertAlmostEqual(meta["margin"], 0.04, places=6)
+
+    def test_soc_bioclip_variant_a_high_untouched(self):
+        os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
+        self.captured["model_text"] = self.SOC_HIGH_TEXT
+        table = self._mock_table({
+            "thalassoma lucasanum": [0.0, 1.0],
+            "halichoeres dispilus": [1.0, 0.0],
+        })
+        with patch("soc_bioclip.load_centroids", return_value=table), \
+             patch("soc_bioclip.load_encoder", side_effect=AssertionError("should not encode")):
+            body = self.post_photo(region="sea-of-cortez", verify="0").get_json()
+        sb = body["meta"]["soc_bioclip"]
+        self.assertEqual(sb["grok_top_confidence"], "high")
+        self.assertEqual((sb["outcome"], sb["reason"], sb["changed"]), ("skipped", "high_confidence_untouched", False))
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Thalassoma lucasanum")
+
+    def test_soc_bioclip_variant_a_unsure_not_filled(self):
+        os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
+        self.captured["model_text"] = self.SOC_LOW_TEXT
+        table = self._mock_table({
+            "thalassoma lucasanum": [0.0, 1.0],
+            "halichoeres dispilus": [1.0, 0.0],
+        })
+        with patch("soc_bioclip.load_centroids", return_value=table), \
+             patch("soc_bioclip.load_encoder", side_effect=AssertionError("should not encode")):
+            body = self.post_photo(region="sea-of-cortez", verify="0").get_json()
+        sb = body["meta"]["soc_bioclip"]
+        self.assertEqual(body["certainty"], "unsure")
+        self.assertEqual((sb["outcome"], sb["reason"], sb["changed"]), ("skipped", "unsure_untouched", False))
+
+    def test_soc_bioclip_fp32_dtype_and_vision_only_extract(self):
+        import struct
+        import tempfile
+        import soc_bioclip
+        self.assertEqual(os.path.basename(soc_bioclip.weights_path()), "vision_fp32.safetensors")
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "full.safetensors")
+            out = os.path.join(d, "vision_fp32.safetensors")
+            arrays = self._tiny_checkpoint(src)
+            n = soc_bioclip.extract_vision_fp32_streaming(src, out)
+            self.assertEqual(n, 2)
+            data_start, header = soc_bioclip._read_safetensors_header(out)
+            self.assertEqual(sorted(k for k in header if k != "__metadata__"), ["a", "b"])
+            self.assertTrue(all(header[k]["dtype"] == "F32" for k in ("a", "b")))
+            with open(out, "rb") as fh:
+                fh.seek(data_start)
+                body = fh.read()
+            for k in ("a", "b"):
+                s0, e0 = header[k]["data_offsets"]
+                got = list(struct.unpack("<%df" % ((e0 - s0) // 4), body[s0:e0]))
+                self.assertEqual(got, arrays["visual." + k], k)
+        try:
+            import torch
+        except ImportError:
+            return
+        weights = "/workspace/finfindr-poc/round3/memory-check-20261231/vision_fp32.safetensors"
+        config = "/workspace/soc-r2/cache-cold/open_clip_config.json"
+        if not (os.path.isfile(weights) and os.path.isfile(config)):
+            return
+        old_w = os.environ.get("FINFINDR_SOC_BIOCLIP_WEIGHTS")
+        old_c = os.environ.get("FINFINDR_SOC_BIOCLIP_CONFIG")
+        os.environ["FINFINDR_SOC_BIOCLIP_WEIGHTS"] = weights
+        os.environ["FINFINDR_SOC_BIOCLIP_CONFIG"] = config
+        try:
+            soc_bioclip._reset_caches_for_tests()
+            bundle = soc_bioclip.load_encoder()
+            self.assertTrue(bundle["weights_file"].endswith("vision_fp32.safetensors"))
+            self.assertEqual(bundle["dtype"], "fp32")
+            self.assertEqual(soc_bioclip.skip_meta("x")["dtype"], "fp32")
+        finally:
+            soc_bioclip._reset_caches_for_tests()
+            if old_w is None:
+                os.environ.pop("FINFINDR_SOC_BIOCLIP_WEIGHTS", None)
+            else:
+                os.environ["FINFINDR_SOC_BIOCLIP_WEIGHTS"] = old_w
+            if old_c is None:
+                os.environ.pop("FINFINDR_SOC_BIOCLIP_CONFIG", None)
+            else:
+                os.environ["FINFINDR_SOC_BIOCLIP_CONFIG"] = old_c

@@ -8916,7 +8916,7 @@ def run_ref_verify_v2(jpeg_bytes, shown, certainty, api_key, request_started, ex
 # --- Sea of Cortez BioCLIP 2 name-fixing step (attempted change, default OFF) ----------
 # When FINFINDR_SOC_BIOCLIP=1 (or SOC_BIOCLIP=1 via X-FinFindr-Eval-Flags), compares
 # Sea of Cortez medium/low named answers against precomputed species-average BioCLIP 2
-# centroids restricted to Grok's own candidates, switching only if margin >= 0.03.
+# centroids restricted to Grok's own candidates, switching only if margin >= 0.04.
 # Never touches high/confident answers and never fills "not sure"/unsure answers.
 # When OFF: zero ML imports, zero extra metadata, responses are byte-identical to base.
 SOC_BIOCLIP_FLAG = soc_bioclip.SOC_BIOCLIP_FLAG

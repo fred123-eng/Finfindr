@@ -6,11 +6,11 @@ header), and:
   - Grok returned a named answer (not "unsure" and not no_match),
   - Grok's pass-1 top confidence is "medium" or "low" (never "high", never "confident"),
 
-BioCLIP 2 (imageomics/bioclip-2, image encoder only, fp16) encodes the uploaded photo and
+BioCLIP 2 (imageomics/bioclip-2, image encoder only, fp32) encodes the uploaded photo and
 compares it against precomputed species-average embeddings (centroids) restricted to Grok's
 own candidates. It switches the top species to another of Grok's own candidates only when
 the library's top candidate beats the runner-up among Grok's library candidates by a margin
-of at least 0.03 (or 1.0 when only one candidate is in the library).
+of at least 0.04 (or 1.0 when only one candidate is in the library).
 
 It never touches high/confident answers, never fills "not sure"/unsure answers with a name,
 never raises certainty, and fails open on missing files or model errors.
@@ -27,7 +27,7 @@ import threading
 import time
 
 SOC_BIOCLIP_FLAG = "FINFINDR_SOC_BIOCLIP"
-SOC_BIOCLIP_MARGIN = 0.03
+SOC_BIOCLIP_MARGIN = 0.04
 SOC_BIOCLIP_MODEL_ID = "imageomics/bioclip-2"
 SOC_BIOCLIP_REGION = "sea-of-cortez"
 SOC_BIOCLIP_SYNONYMS = {
@@ -70,7 +70,7 @@ def weights_path():
     explicit = (os.environ.get("FINFINDR_SOC_BIOCLIP_WEIGHTS") or "").strip()
     if explicit:
         return explicit
-    return os.path.join(cache_dir(), "vision_fp16.safetensors")
+    return os.path.join(cache_dir(), "vision_fp32.safetensors")
 
 
 def config_path():
@@ -263,6 +263,73 @@ def extract_vision_fp16_streaming(full_path, out_path):
     return len(names)
 
 
+
+def extract_vision_fp32_streaming(full_path, out_path):
+    """Copy the visual.* tensors of a full fp32 checkpoint, one tensor at a time.
+
+    The source tensors must already be float32. They are copied byte for byte, so the
+    vision tower is never produced by converting fp16 weights. Only visual.* tensors
+    are written (the text tower is dropped). Peak memory is about one tensor.
+    Writes to a temp file and renames it, so a partial file is never reused.
+    """
+    import struct
+
+    data_start, header = _read_safetensors_header(full_path)
+    names = sorted(k for k in header if k.startswith("visual."))
+    if not names:
+        raise ValueError("no visual.* tensors in checkpoint")
+    out_header = {}
+    offset = 0
+    plan = []
+    for k in names:
+        info = header[k]
+        if info["dtype"] != "F32":
+            raise ValueError(f"vision tensor {k} is {info['dtype']}, expected F32")
+        shape = [int(x) for x in info["shape"]]
+        count = 1
+        for d in shape:
+            count *= d
+        start, end = info["data_offsets"]
+        if int(end) - int(start) != 4 * count:
+            raise ValueError(f"vision tensor {k} size does not match float32")
+        plan.append((k, int(start), int(end), count))
+        out_header[k[len("visual."):]] = {
+            "dtype": "F32", "shape": shape, "data_offsets": [offset, offset + 4 * count],
+        }
+        offset += 4 * count
+    header_bytes = json.dumps(out_header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    header_bytes += b" " * pad
+    tmp_path = out_path + ".tmp"
+    try:
+        with open(full_path, "rb") as fin, open(tmp_path, "wb") as fout:
+            fout.write(struct.pack("<Q", len(header_bytes)))
+            fout.write(header_bytes)
+            for _k, start, end, count in plan:
+                fin.seek(data_start + start)
+                raw = fin.read(end - start)
+                if len(raw) != end - start:
+                    raise ValueError("truncated tensor data")
+                fout.write(raw)
+                del raw
+        _ds, written = _read_safetensors_header(tmp_path)
+        kept = [k for k in written if k != "__metadata__"]
+        if len(kept) != len(names):
+            raise ValueError("extracted file is incomplete")
+        if any(written[k]["dtype"] != "F32" for k in kept):
+            raise ValueError("extracted file is not float32")
+        if os.path.getsize(tmp_path) != 8 + len(header_bytes) + offset:
+            raise ValueError("extracted file size mismatch")
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return len(names)
+
+
 def _delete_downloaded_checkpoint():
     """Delete the downloaded full checkpoint (snapshot symlink and blob) and its cache dir."""
     import shutil
@@ -273,11 +340,11 @@ def _delete_downloaded_checkpoint():
 
 
 def prepare_weights():
-    """Make sure image-only fp16 weights and the config exist locally (first load only).
+    """Make sure image-only fp32 weights and the config exist locally (first load only).
 
-    Reuses vision_fp16.safetensors + open_clip_config.json when both are present.
+    Reuses vision_fp32.safetensors + open_clip_config.json when both are present.
     Otherwise downloads imageomics/bioclip-2 from Hugging Face into the cache dir,
-    extracts the vision fp16 weights by streaming, then deletes the full checkpoint.
+    copies the vision fp32 weights by streaming, then deletes the full checkpoint.
     Returns a dict of timings and the source used.
     """
     w_path = weights_path()
@@ -306,7 +373,7 @@ def prepare_weights():
     cfg_tmp = c_path + ".tmp"
     shutil.copyfile(cfg_src, cfg_tmp)
     os.replace(cfg_tmp, c_path)
-    extract_vision_fp16_streaming(os.path.realpath(full_src), w_path)
+    extract_vision_fp32_streaming(os.path.realpath(full_src), w_path)
     info["extract_ms"] = int(round((time.monotonic() - t1) * 1000))
     info["weights_source"] = "downloaded_and_extracted"
     _delete_downloaded_checkpoint()
@@ -315,7 +382,10 @@ def prepare_weights():
 
 
 def load_encoder():
-    """Load BioCLIP 2 image encoder only in fp16 on CPU (1 thread). Cached in process."""
+    """Load BioCLIP 2 image encoder only in fp32 on CPU (1 thread). Cached in process.
+
+    Weights are read from an fp32 file. An fp16 file is rejected rather than converted.
+    """
     global _CACHED_ENCODER, _CACHED_ENCODER_KEY
     key = (weights_path(), config_path())
     with _STATE_LOCK:
@@ -355,10 +425,17 @@ def load_encoder():
         vision.eval()
         vision.requires_grad_(False)
 
-        # Stream the fp16 weights in one tensor at a time (assign=True swaps in each tensor).
+        # Stream the fp32 weights in one tensor at a time (assign=True swaps in each tensor).
+        # Do not convert: a non-fp32 tensor is an error, never an in-memory fp16-to-fp32 cast.
         with safe_open(w_file, framework="pt", device="cpu") as f:
             for k in f.keys():
-                vision.load_state_dict({k: f.get_tensor(k).to(torch.float16)}, strict=False, assign=True)
+                tensor = f.get_tensor(k)
+                if tensor.dtype != torch.float32:
+                    raise ValueError(f"weights tensor {k} is {tensor.dtype}, expected float32")
+                vision.load_state_dict({k: tensor}, strict=False, assign=True)
+        bad = [n for n, t in list(vision.named_parameters()) + list(vision.named_buffers()) if not t.is_meta and t.dtype != torch.float32]
+        if bad:
+            raise ValueError(f"vision encoder is not float32: {len(bad)} tensors")
         missing = [n for n, t in list(vision.named_parameters()) + list(vision.named_buffers()) if t.is_meta]
         if missing:
             raise ValueError(f"vision weights incomplete: {len(missing)} tensors missing")
@@ -375,7 +452,7 @@ def load_encoder():
             enc_t0 = time.monotonic()
             with Image.open(io.BytesIO(jpeg_bytes)) as img:
                 rgb = img.convert("RGB")
-                tensor = transform(rgb).unsqueeze(0).to(dtype=torch.float16)
+                tensor = transform(rgb).unsqueeze(0).to(dtype=torch.float32)
             with _INFER_LOCK:
                 with torch.inference_mode():
                     feat = vision(tensor)
@@ -386,6 +463,7 @@ def load_encoder():
 
         bundle = {
             "encode": encode_jpeg,
+            "dtype": "fp32",
             "load_ms": load_ms,
             "weights_file": w_file,
             "weights_source": prep_info["weights_source"],
@@ -425,7 +503,7 @@ def skip_meta(reason, region_id="", before_species="", before_certainty="", grok
     return {
         "enabled": True,
         "model": SOC_BIOCLIP_MODEL_ID,
-        "dtype": "fp16",
+        "dtype": "fp32",
         "margin_threshold": SOC_BIOCLIP_MARGIN,
         "region": region_id or "",
         "before_species": before_species or "",
@@ -632,7 +710,7 @@ def run_name_fix(
     meta["runner_up_score"] = round(float(runner_up_score), 6) if runner_up_score is not None else None
     meta["margin"] = round(float(margin), 6)
 
-    # Gate 6: Margin >= 0.03 required to switch a named answer.
+    # Gate 6: Margin >= 0.04 required to switch a named answer (variant A).
     if margin < SOC_BIOCLIP_MARGIN:
         return finish("kept", "below_margin")
 
