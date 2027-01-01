@@ -10464,6 +10464,22 @@ class SocBioclipTests(Ff47GoldenBase):
         import soc_bioclip
         soc_bioclip._reset_caches_for_tests()
         self.encode_calls = 0
+        # Tests written before the target scope check have no taxonomy fixture.
+        # Give those tests marine scope data; scope tests below disable this fixture.
+        self.legacy_marine_scope_fixture = not self._testMethodName.startswith("test_soc_bioclip_target_scope_")
+        if self.legacy_marine_scope_fixture:
+            real_scope = finfindr_server.taxon_in_scope
+
+            def scope_fixture(scientific):
+                status = real_scope(scientific)
+                if (self.legacy_marine_scope_fixture and status is None
+                        and finfindr_server._SOC_TARGET_AUDIT.get() is not None):
+                    return True
+                return status
+
+            scope_patch = patch.object(finfindr_server, "taxon_in_scope", side_effect=scope_fixture)
+            scope_patch.start()
+            self.addCleanup(scope_patch.stop)
 
     def tearDown(self):
         for k in (
@@ -11229,20 +11245,6 @@ class SocBioclipTests(Ff47GoldenBase):
             finally:
                 os.environ.pop("FINFINDR_SOC_BIOCLIP_CACHE_DIR", None)
 
-    def test_soc_bioclip_download_time_limit_fails_open(self):
-        import time
-        import soc_bioclip
-
-        def slow(**_kw):
-            time.sleep(2)
-            return "late"
-
-        started = time.monotonic()
-        with self.assertRaises(TimeoutError):
-            soc_bioclip._download_with_time_limit(slow, 0.05)
-        self.assertLess(time.monotonic() - started, 1.5)
-
-
     def _failclosed_check(self, overrides=None, patches=None, winner=None):
         import time
         from contextlib import ExitStack
@@ -11450,3 +11452,212 @@ class SocBioclipTests(Ff47GoldenBase):
                 with self.subTest(url=url, mode=mode):
                     blocked, _ = run(mode, url)
                     self.assertIn(reason, blocked)
+
+    def _target_scope_request(self, target="Canis lupus", mode="blocked", land="0"):
+        from contextlib import ExitStack
+        fs = finfindr_server
+        os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
+        self.captured["model_text"] = (
+            "Photo quality: good\n"
+            "Common name: Cortez rainbow wrasse\n"
+            "Scientific name: Thalassoma lucasanum\n"
+            "Confidence: medium\n"
+            "Candidate 1: Thalassoma lucasanum | Cortez rainbow wrasse | medium | yellow saddle\n"
+            "Candidate 2: " + target + " | Other animal | medium | visible body\n"
+        )
+        table = self._mock_table({
+            "thalassoma lucasanum": [0.2, 0.0],
+            target.lower(): [0.9, 0.0],
+        })
+        enc = {"encode": self._mock_encoder([1.0, 0.0]), "load_ms": 5}
+        calls = []
+
+        def fetch(scientific):
+            calls.append(scientific)
+            if mode == "exception" and (scientific or "").lower() == target.lower():
+                raise RuntimeError("scope lookup failed")
+            if mode == "missing" and (scientific or "").lower() == target.lower():
+                return None
+            if (scientific or "").lower() == "canis lupus":
+                return {"name": scientific, "iconic_taxon_name": "Mammalia",
+                        "ancestors": [{"name": "Animalia"}, {"name": "Mammalia"},
+                                      {"name": "Canidae"}, {"name": "Canis"}]}
+            return {"name": scientific, "iconic_taxon_name": "Actinopterygii",
+                    "ancestors": [{"name": "Animalia"}, {"name": "Actinopterygii"},
+                                  {"name": "Labridae"}]}
+
+        def wolves_or_fish(scientific):
+            if (scientific or "").lower() == "canis lupus":
+                return {"marine": False, "freshwater": False, "brackish": False, "terrestrial": True}
+            return {"marine": True, "freshwater": False, "brackish": False, "terrestrial": False}
+
+        env = {"FINFINDR_SCOPE": "marine", "FINFINDR_LAND_NOT_MARINE": land or "0"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env))
+            if land is None:
+                os.environ.pop("FINFINDR_LAND_NOT_MARINE", None)
+            stack.enter_context(patch("soc_bioclip.load_centroids", return_value=table))
+            stack.enter_context(patch("soc_bioclip.load_encoder", return_value=enc))
+            stack.enter_context(patch.object(fs, "fetch_inat_taxon", side_effect=fetch))
+            stack.enter_context(patch.object(fs, "_worms_habitat", side_effect=wolves_or_fish))
+            stack.enter_context(patch.object(fs, "count_research_records", return_value=5))
+            # Make every other target condition favorable, so only marine scope decides.
+            stack.enter_context(patch.object(fs, "species_on_list", return_value=True))
+            stack.enter_context(patch.object(fs, "taxon_is_freshwater_or_inland", return_value=False))
+            if mode == "qa":
+                real_scope = fs.taxon_in_scope
+
+                def qa_scope(name):
+                    if (name or "").lower() == "canis lupus":
+                        return False
+                    return real_scope(name)
+
+                stack.enter_context(patch.object(fs, "taxon_in_scope", side_effect=qa_scope))
+            elif mode == "scope_exception":
+                real_scope = fs.taxon_in_scope
+
+                def failing_scope(name):
+                    if (name or "").lower() == target.lower():
+                        raise RuntimeError("scope check failed")
+                    return real_scope(name)
+
+                stack.enter_context(patch.object(fs, "taxon_in_scope", side_effect=failing_scope))
+            elif mode == "scope_missing":
+                real_scope = fs.taxon_in_scope
+
+                def missing_scope(name):
+                    if (name or "").lower() == target.lower():
+                        return None
+                    return real_scope(name)
+
+                stack.enter_context(patch.object(fs, "taxon_in_scope", side_effect=missing_scope))
+            body = self.post_photo(region="sea-of-cortez", verify="0", lat="24.2", lng="-110.3").get_json()
+        return body
+
+    def _assert_target_scope_blocked(self, body, target, reason):
+        sb = (body.get("meta") or {}).get("soc_bioclip") or {}
+        self.assertTrue(sb, body)
+        self.assertEqual(sb.get("outcome"), "kept", body)
+        self.assertFalse(sb.get("changed"), sb)
+        self.assertIn(reason, sb.get("blocked_checks") or [], body)
+        self.assertEqual(sb.get("blocked_target"), target, sb)
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Thalassoma lucasanum")
+        if reason == "not_marine":
+            self.assertEqual(sb.get("reason"), "not_marine", sb)
+        else:
+            self.assertEqual(sb.get("reason"), "blocked_range_check", sb)
+
+    def test_soc_bioclip_target_scope_canis_lupus_land_flag_off_and_on(self):
+        for land in (None, "0", "1"):
+            for target_mode in ("qa", "blocked"):
+                with self.subTest(land=land, mode=target_mode):
+                    body = self._target_scope_request("Canis lupus", target_mode, land)
+                    self._assert_target_scope_blocked(body, "Canis lupus", "not_marine")
+
+    def test_soc_bioclip_target_scope_land_table_overrides_in_scope_result(self):
+        wolf = {"scientific_name": "Canis lupus", "common_name": "Gray wolf",
+                "confidence": "medium", "off_list": False}
+        with patch.dict(os.environ, {"FINFINDR_SCOPE": "marine", "FINFINDR_LAND_NOT_MARINE": "1"}):
+            blocked, _ = self._failclosed_check(patches={"taxon_in_scope": True}, winner=wolf)
+        self.assertIn("not_marine", blocked)
+        with patch.dict(os.environ, {"FINFINDR_SCOPE": "marine", "FINFINDR_LAND_NOT_MARINE": "0"}):
+            blocked, _ = self._failclosed_check(patches={"taxon_in_scope": True}, winner=wolf)
+        self.assertNotIn("not_marine", blocked)
+
+    def test_soc_bioclip_target_scope_exception_and_no_data_block(self):
+        target = "Halichoeres dispilus"
+        for land in ("0", "1"):
+            for mode, reason in (
+                ("scope_exception", "marine_scope_error:RuntimeError"),
+                ("scope_missing", "marine_scope_no_data"),
+            ):
+                with self.subTest(land=land, mode=mode):
+                    body = self._target_scope_request(target, mode, land)
+                    self._assert_target_scope_blocked(body, target, reason)
+            blocked, _ = self._failclosed_check(patches={"fetch_inat_taxon": None, "_worms_is_marine": None})
+            self.assertIn("marine_scope_no_data", blocked)
+            blocked, _ = self._failclosed_check(patches={"taxon_in_scope": RuntimeError("scope failed")})
+            self.assertIn("marine_scope_error:RuntimeError", blocked)
+
+    def test_soc_bioclip_target_scope_marine_target_still_switches(self):
+        for land in ("0", "1"):
+            with self.subTest(land=land):
+                body = self._target_scope_request("Halichoeres dispilus", "marine", land)
+                sb = (body.get("meta") or {}).get("soc_bioclip") or {}
+                self.assertEqual((sb.get("outcome"), sb.get("reason"), sb.get("changed")),
+                                 ("switched", "margin_met", True), body)
+                self.assertEqual(body["candidates"][0]["scientific_name"], "Halichoeres dispilus")
+
+    def test_soc_bioclip_overall_weights_deadline_covers_both_downloads(self):
+        import types
+        import soc_bioclip
+        calls = []
+        workers = []
+
+        def download(repo_id, filename, cache_dir):
+            calls.append(filename)
+            workers.append(threading.current_thread())
+            if len(calls) == 2:
+                release.wait(5)
+            else:
+                time.sleep(0.15)
+            os.makedirs(cache_dir, exist_ok=True)
+            dst = os.path.join(cache_dir, filename)
+            with open(dst, "w") as fh:
+                fh.write("{}")
+            return dst
+
+        release = threading.Event()
+        hub = types.ModuleType("huggingface_hub")
+        hub.hf_hub_download = download
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                with patch.dict(os.environ, {"FINFINDR_SOC_BIOCLIP_CACHE_DIR": d}), \
+                     patch.dict(sys.modules, {"huggingface_hub": hub}), \
+                     patch.object(soc_bioclip, "SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S", 0.35):
+                    started = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        soc_bioclip.prepare_weights()
+                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertEqual(calls, ["open_clip_config.json", "open_clip_model.safetensors"])
+                    # A timed-out worker still owns the cache files; don't start a second one.
+                    with self.assertRaises(TimeoutError):
+                        soc_bioclip.prepare_weights()
+                    release.set()
+                    workers[0].join(2)
+                    self.assertFalse(workers[0].is_alive())
+                    self.assertFalse(os.path.isdir(soc_bioclip.download_dir()))
+                    with self.assertRaises(TimeoutError):
+                        soc_bioclip.prepare_weights(request_time_left=soc_bioclip.SOC_BIOCLIP_AFTER_WEIGHTS_RESERVE_S)
+            finally:
+                release.set()
+
+    def test_soc_bioclip_weights_deadline_uses_remaining_request_time_and_fails_open(self):
+        import soc_bioclip
+        os.environ["FINFINDR_SOC_BIOCLIP"] = "1"
+        self.captured["model_text"] = self.SOC_MED_TEXT
+        table = self._mock_table({"thalassoma lucasanum": [0.2, 0.0], "halichoeres dispilus": [0.9, 0.0]})
+        seen = []
+
+        def load():
+            seen.append(soc_bioclip._REQUEST_DEADLINE.get())
+            soc_bioclip.prepare_weights()
+
+        with patch("soc_bioclip.load_centroids", return_value=table), \
+             patch("soc_bioclip.load_encoder", side_effect=load), \
+             patch.object(finfindr_server, "job_wall_seconds", return_value=10), \
+             patch.object(soc_bioclip, "_prepare_weights_impl") as acquire:
+            before = time.monotonic()
+            resp = self.post_photo(region="sea-of-cortez", verify="0")
+            after = time.monotonic()
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["candidates"][0]["scientific_name"], "Thalassoma lucasanum")
+        sb = body["meta"]["soc_bioclip"]
+        self.assertEqual((sb["outcome"], sb["reason"]), ("error", "encoder_unavailable"), sb)
+        acquire.assert_not_called()
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0])
+        self.assertGreaterEqual(seen[0], before + 10)
+        self.assertLessEqual(seen[0], after + 10)
+        self.assertIsNone(soc_bioclip._REQUEST_DEADLINE.get())

@@ -19,6 +19,7 @@ All heavy ML libraries (torch, open_clip, safetensors, numpy) are imported lazil
 when the flag is OFF, none of them are imported or loaded.
 """
 
+import contextvars
 import io
 import json
 import os
@@ -340,7 +341,13 @@ def _delete_downloaded_checkpoint():
 
 
 SOC_BIOCLIP_FP32_SHA256 = "9317855c1e147545f83bf044bba97038677c46129f05652e9435c8ec2553ed25"
-SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S = 180
+# One deadline for verifying cached weights, both downloads, extraction and final verification.
+# 240 s job - 90 s leaves 150 s for Grok and the rest of the request.
+SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S = 90
+SOC_BIOCLIP_AFTER_WEIGHTS_RESERVE_S = 30
+_WEIGHTS_WORKER = None
+_WEIGHTS_WORKER_LOCK = threading.Lock()
+_REQUEST_DEADLINE = contextvars.ContextVar("soc_bioclip_request_deadline", default=None)
 
 
 def _fp32_file_sha256(path):
@@ -353,29 +360,57 @@ def _fp32_file_sha256(path):
     return digest.hexdigest()
 
 
-def _download_with_time_limit(download, timeout_s, **kwargs):
-    """Run one weights download with a time limit. Raises TimeoutError if it hangs."""
-    import threading
+_WEIGHTS_CANCELLED = contextvars.ContextVar("soc_bioclip_weights_cancelled", default=None)
 
-    box = {}
 
-    def run():
-        try:
-            box["value"] = download(**kwargs)
-        except Exception as exc:
-            box["error"] = exc
+def _check_weights_cancelled():
+    cancelled = _WEIGHTS_CANCELLED.get()
+    if cancelled is not None and cancelled.is_set():
+        raise TimeoutError("BioCLIP weights acquisition deadline expired")
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(timeout_s)
+
+def prepare_weights(request_time_left=None):
+    """Acquire weights within one overall deadline. The caller fails open on timeout."""
+    global _WEIGHTS_WORKER
+    limit = float(SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S)
+    if request_time_left is None:
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is not None:
+            request_time_left = deadline - time.monotonic()
+    if request_time_left is not None:
+        limit = min(limit, float(request_time_left) - SOC_BIOCLIP_AFTER_WEIGHTS_RESERVE_S)
+    if limit <= 0:
+        raise TimeoutError("BioCLIP weights acquisition has no time left in the request")
+
+    with _WEIGHTS_WORKER_LOCK:
+        if _WEIGHTS_WORKER is not None and _WEIGHTS_WORKER.is_alive():
+            raise TimeoutError("previous BioCLIP weights acquisition is still running")
+        box = {}
+        cancelled = threading.Event()
+        ctx = contextvars.copy_context()
+
+        def work():
+            _WEIGHTS_CANCELLED.set(cancelled)
+            try:
+                box["value"] = _prepare_weights_impl()
+            except BaseException as exc:
+                box["error"] = exc
+                if cancelled.is_set():
+                    _delete_downloaded_checkpoint()
+
+        thread = threading.Thread(target=lambda: ctx.run(work), daemon=True, name="bioclip-weights")
+        _WEIGHTS_WORKER = thread
+        thread.start()
+    thread.join(limit)
     if thread.is_alive():
-        raise TimeoutError("BioCLIP weights download exceeded %s seconds" % timeout_s)
+        cancelled.set()
+        raise TimeoutError("BioCLIP weights acquisition exceeded %s seconds" % round(limit, 3))
     if "error" in box:
         raise box["error"]
     return box["value"]
 
 
-def prepare_weights():
+def _prepare_weights_impl():
     """Make sure image-only fp32 weights and the config exist locally (first load only).
 
     Reuses vision_fp32.safetensors + open_clip_config.json when both are present.
@@ -406,14 +441,14 @@ def prepare_weights():
     dl = download_dir()
     os.makedirs(dl, exist_ok=True)
     try:
-        cfg_src = _download_with_time_limit(
-            hf_hub_download, SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S,
+        cfg_src = hf_hub_download(
             repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_config.json", cache_dir=dl,
         )
-        full_src = _download_with_time_limit(
-            hf_hub_download, SOC_BIOCLIP_DOWNLOAD_TIMEOUT_S,
+        _check_weights_cancelled()
+        full_src = hf_hub_download(
             repo_id=SOC_BIOCLIP_MODEL_ID, filename="open_clip_model.safetensors", cache_dir=dl,
         )
+        _check_weights_cancelled()
         info["download_ms"] = int(round((time.monotonic() - t0) * 1000))
 
         t1 = time.monotonic()
@@ -437,6 +472,70 @@ def prepare_weights():
     _delete_downloaded_checkpoint()
     info["full_checkpoint_deleted"] = not os.path.isdir(dl)
     return info
+
+
+def _file_backed_weight_ranges(module, w_file):
+    """Return whole pages whose tensor data comes directly from the fp32 weights file.
+
+    Only unchanged, private mappings of that file are eligible. Discarding these
+    pages from the process is safe: the next access reads the same bytes again.
+    """
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        import mmap
+
+        st = os.stat(w_file)
+        mappings = []
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="surrogateescape") as fh:
+            for line in fh:
+                parts = line.split(None, 5)
+                if len(parts) < 5 or parts[1] != "rw-p":
+                    continue
+                major, minor = parts[3].split(":")
+                if (int(major, 16), int(minor, 16), int(parts[4])) != (
+                    os.major(st.st_dev), os.minor(st.st_dev), st.st_ino
+                ):
+                    continue
+                lo, hi = (int(x, 16) for x in parts[0].split("-"))
+                mappings.append((lo, hi))
+        page = mmap.PAGESIZE
+        ranges = []
+        if not mappings:
+            return ranges
+        for t in list(module.parameters()) + list(module.buffers()):
+            if t.is_meta or t.requires_grad or not t.is_contiguous() or t.numel() == 0:
+                continue
+            lo = t.data_ptr()
+            hi = lo + t.numel() * t.element_size()
+            if any(a <= lo and hi <= b for a, b in mappings):
+                start = ((lo + page - 1) // page) * page
+                end = (hi // page) * page
+                if end > start:
+                    ranges.append((start, end - start))
+        return ranges
+    except Exception:
+        return []
+
+
+def _release_unused_heap():
+    """Collect unused load-time objects and return free glibc heap memory."""
+    import gc
+
+    gc.collect()
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is not None:
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            trim(0)
+    except Exception:
+        pass
 
 
 def load_encoder():
@@ -491,6 +590,7 @@ def load_encoder():
                 if tensor.dtype != torch.float32:
                     raise ValueError(f"weights tensor {k} is {tensor.dtype}, expected float32")
                 vision.load_state_dict({k: tensor}, strict=False, assign=True)
+                del tensor
         bad = [n for n, t in list(vision.named_parameters()) + list(vision.named_buffers()) if not t.is_meta and t.dtype != torch.float32]
         if bad:
             raise ValueError(f"vision encoder is not float32: {len(bad)} tensors")
@@ -504,6 +604,58 @@ def load_encoder():
         prep["size"] = (224, 224)
         transform = image_transform_v2(PreprocessCfg(**prep), is_train=False)
 
+        # Release file-backed weight pages after each transformer block finishes.
+        # Values are unchanged; subsequent requests fault the pages back in.
+        release_weights = lambda ranges: None
+        remaining_ranges = []
+        retained_tensors = []
+        try:
+            import ctypes
+            import mmap
+
+            blocks = list(vision.transformer.resblocks)
+            block_ranges = [_file_backed_weight_ranges(block, w_file) for block in blocks]
+            all_ranges = _file_backed_weight_ranges(vision, w_file)
+            if all_ranges:
+                madvise = ctypes.CDLL(None, use_errno=True).madvise
+                madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                madvise.restype = ctypes.c_int
+
+                def release_weights(ranges):
+                    for start, length in ranges:
+                        try:
+                            madvise(start, length, mmap.MADV_DONTNEED)
+                        except Exception:
+                            return
+
+                block_set = {r for group in block_ranges for r in group}
+                remaining_ranges = [r for r in all_ranges if r not in block_set]
+                # Keep the mapped tensors alive for as long as the hooks use their addresses.
+                retained_tensors = list(vision.parameters()) + list(vision.buffers())
+
+                def add_release_hook(block, ranges):
+                    def hook(module, inputs, output):
+                        release_weights(ranges)
+                    block.register_forward_hook(hook, always_call=True)
+
+                for block, ranges in zip(blocks, block_ranges):
+                    if ranges:
+                        add_release_hook(block, ranges)
+                del block, ranges
+        except Exception:
+            # Memory cleanup is optional and must not prevent inference.
+            pass
+
+        release_weights(remaining_ranges)
+        del cfg, model_cfg, prep
+        if "all_ranges" in locals():
+            del all_ranges
+        if "block_ranges" in locals():
+            del block_ranges
+        if "block_set" in locals():
+            del block_set
+        _release_unused_heap()
+
         load_ms = int(round((time.monotonic() - t0) * 1000))
 
         def encode_jpeg(jpeg_bytes):
@@ -512,8 +664,11 @@ def load_encoder():
                 rgb = img.convert("RGB")
                 tensor = transform(rgb).unsqueeze(0).to(dtype=torch.float32)
             with _INFER_LOCK:
-                with torch.inference_mode():
-                    feat = vision(tensor)
+                try:
+                    with torch.inference_mode():
+                        feat = vision(tensor)
+                finally:
+                    release_weights(remaining_ranges)
             vec = feat.to(dtype=torch.float32).squeeze(0).cpu().numpy()
             vec = vec / (float(np.linalg.norm(vec)) + 1e-12)
             enc_ms = int(round((time.monotonic() - enc_t0) * 1000))

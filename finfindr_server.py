@@ -9178,6 +9178,24 @@ def _soc_bioclip_target_range_check_impl(
         missing.append("off_list_no_data:target_flag")
     if missing:
         return missing, {}
+    # Same scope and land-table checks as the NOT_MARINE gate for a top answer.
+    # A switch requires a definite in-scope result.
+    try:
+        land_target = bool(
+            land_not_marine_enabled()
+            and scope_setting() == "marine"
+            and static_land_genus(focus)
+        )
+        if land_target:
+            return ["not_marine"], {}
+        target_scope = taxon_in_scope(focus)
+    except Exception as exc:
+        return [_soc_target_error("marine_scope", exc)], {}
+    if target_scope is False:
+        return ["not_marine"], {}
+    if target_scope is not True:
+        return ["marine_scope_no_data"], {}
+
     rule = range_rule()
     evidence = []
     discovery = None
@@ -11121,16 +11139,20 @@ def _identify_with_nature(
         except Exception:
             app.logger.warning("ff34 feature meta failed", exc_info=True)
     if soc_bioclip_enabled():
-        sb_winner, sb_meta = soc_bioclip.run_name_fix(
-            jpeg_bytes=jpeg_bytes,
-            region_id=region["id"],
-            shown=shown,
-            certainty=certainty,
-            no_match=bool(no_match),
-            model_candidates=(result or {}).get("model_candidates"),
-            identify_confidence_before_verify=identify_confidence_before_verify,
-            leading_before_verify=leading_before_verify,
-        )
+        sb_deadline_token = soc_bioclip._REQUEST_DEADLINE.set(request_started + job_wall_seconds())
+        try:
+            sb_winner, sb_meta = soc_bioclip.run_name_fix(
+                jpeg_bytes=jpeg_bytes,
+                region_id=region["id"],
+                shown=shown,
+                certainty=certainty,
+                no_match=bool(no_match),
+                model_candidates=(result or {}).get("model_candidates"),
+                identify_confidence_before_verify=identify_confidence_before_verify,
+                leading_before_verify=leading_before_verify,
+            )
+        finally:
+            soc_bioclip._REQUEST_DEADLINE.reset(sb_deadline_token)
         if sb_winner is not None and sb_meta.get("changed") and certainty != "unsure":
             blocked, target_range = soc_bioclip_target_range_check(
                 sb_winner,
@@ -11158,7 +11180,7 @@ def _identify_with_nature(
                 blocked = ["range_check_no_data"]
             if blocked:
                 sb_meta["outcome"] = "kept"
-                sb_meta["reason"] = "blocked_range_check"
+                sb_meta["reason"] = "not_marine" if "not_marine" in blocked else "blocked_range_check"
                 sb_meta["changed"] = False
                 sb_meta["after_species"] = sb_meta.get("before_species") or ""
                 sb_meta["after_certainty"] = sb_meta.get("before_certainty") or certainty
